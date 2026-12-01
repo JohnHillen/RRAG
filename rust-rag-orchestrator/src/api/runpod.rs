@@ -10,13 +10,24 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     fs,
-    os::unix::fs::PermissionsExt,
     path::Path,
     process::Command,
     sync::{Arc, OnceLock, RwLock},
     time::Duration,
 };
 use tracing::{info, warn};
+
+fn set_file_mode_600(path: &str) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
 
 const TUNNEL_ACTIVE_FLAG: &str = "/tmp/runpod_ui_tunnel.active";
 const UNLOCKED_KEY_PATH: &str = "/tmp/runpod_ui_unlocked_ed25519";
@@ -91,7 +102,7 @@ fn derive_keystream_block(secret_seed: &str, block_idx: usize) -> [u8; 16] {
 
 /// Encrypts a credential string using a keystream derived from the instance secret (`surreal_pass`)
 /// so credentials are never stored in plaintext on disk in SurrealKV.
-fn seal_credential(plain: &str, secret_seed: &str) -> String {
+pub(crate) fn seal_credential(plain: &str, secret_seed: &str) -> String {
     if plain.is_empty() {
         return String::new();
     }
@@ -105,7 +116,7 @@ fn seal_credential(plain: &str, secret_seed: &str) -> String {
 }
 
 /// Decrypts a credential string previously sealed with `seal_credential`.
-fn unseal_credential(stored: &str, secret_seed: &str) -> String {
+pub(crate) fn unseal_credential(stored: &str, secret_seed: &str) -> String {
     let trimmed = stored.trim();
     if trimmed.is_empty() {
         return String::new();
@@ -423,7 +434,7 @@ fn prepare_unlocked_ssh_key(private_key_pem: &str, passphrase: &str) -> Result<S
     let tmp_check = "/tmp/runpod_key_check.tmp";
     fs::write(tmp_check, format!("{}\n", trimmed))
         .context("Konnte temporäre SSH-Key-Datei nicht schreiben")?;
-    let _ = fs::set_permissions(tmp_check, fs::Permissions::from_mode(0o600));
+    set_file_mode_600(tmp_check);
 
     // Extract public key using provided passphrase (or empty passphrase)
     let pub_out = Command::new("ssh-keygen")
@@ -454,7 +465,7 @@ fn prepare_unlocked_ssh_key(private_key_pem: &str, passphrase: &str) -> Result<S
     }
 
     fs::copy(tmp_check, UNLOCKED_KEY_PATH)?;
-    let _ = fs::set_permissions(UNLOCKED_KEY_PATH, fs::Permissions::from_mode(0o600));
+    set_file_mode_600(UNLOCKED_KEY_PATH);
     let _ = fs::remove_file(tmp_check);
 
     Ok(pub_key)
@@ -469,7 +480,7 @@ fn check_key_needs_passphrase(private_key_pem: &str, passphrase: &str) -> bool {
     if fs::write(tmp_probe, format!("{}\n", trimmed)).is_err() {
         return false;
     }
-    let _ = fs::set_permissions(tmp_probe, fs::Permissions::from_mode(0o600));
+    set_file_mode_600(tmp_probe);
     let ok = Command::new("ssh-keygen")
         .args(["-y", "-P", passphrase, "-f", tmp_probe])
         .output()

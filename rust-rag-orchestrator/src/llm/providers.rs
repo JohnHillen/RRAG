@@ -88,15 +88,20 @@ impl LlmClient {
             });
         }
 
+        let mut options = json!({
+            "temperature": temperature,
+            "num_ctx": effective_num_ctx
+        });
+        if let Some(ng) = cfg.ollama_num_gpu {
+            options["num_gpu"] = json!(ng);
+        }
+
         let mut payload = json!({
             "model": model,
             "messages": chat_msgs,
             "stream": false,
             "keep_alive": -1,
-            "options": {
-                "temperature": temperature,
-                "num_ctx": effective_num_ctx
-            }
+            "options": options
         });
 
         if disable_think && is_thinking_model(model) {

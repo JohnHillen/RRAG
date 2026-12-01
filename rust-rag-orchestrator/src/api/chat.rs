@@ -1,7 +1,7 @@
 use crate::{
     attachments::{prepare_ephemeral_attachment_chunks, ChatAttachment},
     db::RetrievedChunk,
-    llm::{ChatMessage, LlmClient, LlmRuntimeConfig},
+    llm::{ChatMessage, LlmClient},
     retrieval::{
         build_conversational_retrieval_query, execute_retrieval_pipeline, RetrievalMetrics,
     },
@@ -42,18 +42,27 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct LlmConfigUpdateRequest {
-    pub llm_provider: String,
-    pub llm_base_url: String,
+    #[serde(default)]
+    pub llm_provider: Option<String>,
+    #[serde(default)]
+    pub llm_base_url: Option<String>,
     #[serde(default)]
     pub llm_api_key: Option<String>,
-    pub llm_model: String,
+    #[serde(default)]
+    pub llm_model: Option<String>,
+    /// Optional Ollama GPU layer count (`0` = pure CPU, `> 0` = explicit GPU layers, `< 0` = reset to default/all GPU layers).
+    #[serde(default)]
+    pub ollama_num_gpu: Option<i32>,
+    #[serde(default)]
+    pub enable_graph_extraction: Option<bool>,
 }
 
 /// Returns currently active LLM configuration and discovered models (`GET /v1/llm/config`)
 pub async fn get_llm_config_handler(State(state): State<AppState>) -> impl IntoResponse {
     let cfg = state.llm.get_runtime_config();
+    let enc = state.inference.get_runtime_config();
     let available_models = state.llm.discover_models(Some(&cfg)).await;
     let has_key = !cfg.llm_api_key.is_empty() && cfg.llm_api_key != "ollama";
     Json(json!({
@@ -61,12 +70,15 @@ pub async fn get_llm_config_handler(State(state): State<AppState>) -> impl IntoR
         "llm_base_url": cfg.llm_base_url,
         "llm_model": cfg.llm_model,
         "has_api_key": has_key,
+        "ollama_num_gpu": cfg.ollama_num_gpu,
+        "enable_graph_extraction": cfg.enable_graph_extraction,
         "available_models": available_models,
+        "active_compute_mode": state.compute.get_active_mode(),
         "orchestrator_port": state.config.orchestrator_port,
         "surreal_url": state.config.surreal_url,
-        "tei_embed_url": state.inference.get_embed_url(),
-        "tei_rerank_url": state.config.tei_rerank_url,
-        "tei_rerank_fast_url": state.config.tei_rerank_fast_url
+        "tei_embed_url": enc.embed_base_url,
+        "tei_rerank_url": enc.rerank_url,
+        "tei_rerank_fast_url": enc.rerank_fast_url
     }))
 }
 
@@ -75,26 +87,20 @@ pub async fn update_llm_config_handler(
     State(state): State<AppState>,
     Json(req): Json<LlmConfigUpdateRequest>,
 ) -> impl IntoResponse {
-    let updated = state.llm.update_runtime_config(
-        req.llm_provider,
-        req.llm_base_url,
-        req.llm_api_key.clone(),
-        req.llm_model,
-    );
+    let updated = state.llm.apply_patch(crate::llm::LlmConfigPatch {
+        llm_provider: req.llm_provider,
+        llm_base_url: req.llm_base_url,
+        llm_api_key: req.llm_api_key,
+        llm_model: req.llm_model,
+        ollama_num_gpu: req.ollama_num_gpu,
+        enable_graph_extraction: req.enable_graph_extraction,
+    });
     info!(
-        "LLM configuration updated live -> Provider: {}, URL: {}, Model: {}",
-        updated.llm_provider, updated.llm_base_url, updated.llm_model
+        "LLM configuration updated live -> Provider: {}, URL: {}, Model: {}, num_gpu: {:?}",
+        updated.llm_provider, updated.llm_base_url, updated.llm_model, updated.ollama_num_gpu
     );
 
-    let _ = state
-        .db
-        .save_system_llm_settings(
-            &updated.llm_provider,
-            &updated.llm_base_url,
-            req.llm_api_key.as_deref().or(Some(&updated.llm_api_key)),
-            &updated.llm_model,
-        )
-        .await;
+    let _ = state.db.save_system_llm_runtime_config(&updated).await;
 
     let available_models = state.llm.discover_models(Some(&updated)).await;
     let has_key = !updated.llm_api_key.is_empty() && updated.llm_api_key != "ollama";
@@ -104,6 +110,8 @@ pub async fn update_llm_config_handler(
         "llm_base_url": updated.llm_base_url,
         "llm_model": updated.llm_model,
         "has_api_key": has_key,
+        "ollama_num_gpu": updated.ollama_num_gpu,
+        "enable_graph_extraction": updated.enable_graph_extraction,
         "available_models": available_models
     }))
 }
@@ -113,17 +121,15 @@ pub async fn discover_llm_models_handler(
     State(state): State<AppState>,
     Json(req): Json<LlmConfigUpdateRequest>,
 ) -> impl IntoResponse {
-    let current = state.llm.get_runtime_config();
-    let effective_key = req
-        .llm_api_key
-        .filter(|k| !k.is_empty())
-        .unwrap_or(current.llm_api_key);
-    let temp_cfg = LlmRuntimeConfig {
+    let mut temp_cfg = state.llm.get_runtime_config();
+    temp_cfg.apply_patch(crate::llm::LlmConfigPatch {
         llm_provider: req.llm_provider,
         llm_base_url: req.llm_base_url,
-        llm_api_key: effective_key,
+        llm_api_key: req.llm_api_key,
         llm_model: req.llm_model,
-    };
+        ollama_num_gpu: req.ollama_num_gpu,
+        enable_graph_extraction: req.enable_graph_extraction,
+    });
     let models = state.llm.discover_models(Some(&temp_cfg)).await;
     Json(json!({ "available_models": models }))
 }
@@ -283,7 +289,10 @@ pub async fn openai_chat_handler(
                 "id": format!("chatcmpl-{}", Uuid::new_v4()),
                 "object": "chat.completion",
                 "created": 1730000000,
-                "model": req.model.unwrap_or_else(|| state.config.llm_model.clone()),
+                "model": req
+                    .model
+                    .filter(|m| !m.is_empty() && m != "rag-default")
+                    .unwrap_or_else(|| state.llm.get_runtime_config().llm_model),
                 "choices": [{
                     "index": 0,
                     "message": { "role": "assistant", "content": answer },

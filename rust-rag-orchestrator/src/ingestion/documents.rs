@@ -112,7 +112,12 @@ pub async fn switch_or_create_project_db_handler(
     State(state): State<AppState>,
     Json(req): Json<SwitchProjectDbRequest>,
 ) -> impl IntoResponse {
-    match state.db.create_or_switch_project_database(&req.db_name).await {
+    let active_dim = state.inference.get_runtime_config().embed_dim;
+    match state
+        .db
+        .create_or_switch_project_database_with_dim(&req.db_name, active_dim)
+        .await
+    {
         Ok(active_db) => {
             info!("Switched active SurrealDB project database to '{}'", active_db);
             let dbs = state.db.list_project_databases().await.unwrap_or_default();

@@ -13,15 +13,24 @@ pub struct AppConfig {
     pub external_surreal_ns: String,
     pub external_surreal_db: String,
     pub external_db_schema_prompt: Option<String>,
+    pub compute_mode: String,
+    pub embed_provider: String,
     pub tei_embed_url: String,
+    pub embed_api_key: String,
+    pub embedding_model: String,
+    pub embedding_dim: usize,
+    pub embed_batch_size: usize,
+    pub rerank_provider: String,
     pub tei_rerank_url: String,
     pub tei_rerank_fast_url: String,
+    pub rerank_api_key: String,
     pub reranker_model: String,
     pub reranker_fast_model: String,
     pub llm_provider: String,
     pub llm_base_url: String,
     pub llm_api_key: String,
     pub llm_model: String,
+    pub ollama_num_gpu: Option<i32>,
     pub enable_graph_extraction: bool,
     pub orchestrator_port: u16,
     pub chunk_max_chars: usize,
@@ -44,6 +53,16 @@ impl AppConfig {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
 
+        let compute_mode = env::var("COMPUTE_MODE")
+            .unwrap_or_else(|_| "cpu".into())
+            .trim()
+            .to_lowercase();
+        let default_batch_size = if compute_mode == "gpu" || compute_mode == "metal" {
+            64
+        } else {
+            16
+        };
+
         Self {
             surreal_url: env::var("SURREAL_URL").unwrap_or_else(|_| "http://localhost:8000".into()),
             surreal_user: env::var("SURREAL_USER").unwrap_or_else(|_| "root".into()),
@@ -61,12 +80,28 @@ impl AppConfig {
             external_surreal_db: env::var("EXTERNAL_SURREAL_DB")
                 .unwrap_or_else(|_| "external_db".into()),
             external_db_schema_prompt,
+            compute_mode,
+            embed_provider: env::var("EMBED_PROVIDER").unwrap_or_else(|_| "tei".into()),
             tei_embed_url: env::var("TEI_EMBED_URL")
                 .unwrap_or_else(|_| "http://localhost:8081".into()),
+            embed_api_key: env::var("EMBED_API_KEY").unwrap_or_default(),
+            embedding_model: env::var("EMBEDDING_MODEL")
+                .unwrap_or_else(|_| "BAAI/bge-m3".into()),
+            embedding_dim: env::var("EMBEDDING_DIM")
+                .ok()
+                .and_then(|d| d.parse().ok())
+                .unwrap_or(1024),
+            embed_batch_size: env::var("EMBED_BATCH_SIZE")
+                .ok()
+                .and_then(|b| b.parse().ok())
+                .filter(|&b| b > 0)
+                .unwrap_or(default_batch_size),
+            rerank_provider: env::var("RERANK_PROVIDER").unwrap_or_else(|_| "tei".into()),
             tei_rerank_url: env::var("TEI_RERANK_URL")
                 .unwrap_or_else(|_| "http://localhost:8082".into()),
             tei_rerank_fast_url: env::var("TEI_RERANK_FAST_URL")
                 .unwrap_or_else(|_| "http://localhost:8083".into()),
+            rerank_api_key: env::var("RERANK_API_KEY").unwrap_or_default(),
             reranker_model: env::var("RERANKER_MODEL")
                 .unwrap_or_else(|_| "BAAI/bge-reranker-v2-m3".into()),
             reranker_fast_model: env::var("RERANKER_FAST_MODEL")
@@ -76,6 +111,9 @@ impl AppConfig {
                 .unwrap_or_else(|_| "http://host.docker.internal:11434/v1".into()),
             llm_api_key: env::var("LLM_API_KEY").unwrap_or_else(|_| "ollama".into()),
             llm_model: env::var("LLM_MODEL").unwrap_or_else(|_| "llama3.1:8b".into()),
+            ollama_num_gpu: env::var("OLLAMA_NUM_GPU")
+                .ok()
+                .and_then(|v| v.trim().parse::<i32>().ok()),
             enable_graph_extraction: env::var("ENABLE_GRAPH_EXTRACTION")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
                 .unwrap_or(false),

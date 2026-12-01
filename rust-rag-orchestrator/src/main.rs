@@ -8,11 +8,12 @@ pub mod retrieval;
 #[path = "../../Showcase/mod.rs"]
 pub mod showcases;
 
-pub use api::{chat, mcp, runpod};
+pub use api::{chat, compute, mcp, runpod};
 pub use ingestion::{attachments, documents, pdf};
 pub use retrieval::{execute_retrieval_pipeline, sql_formatter, text_to_sql};
 
 use anyhow::Result;
+use api::compute::ComputeManager;
 use axum::{
     extract::{DefaultBodyLimit, State},
     response::IntoResponse,
@@ -36,6 +37,7 @@ pub struct AppState {
     pub external_db: Option<db::external::ExternalDbClient>,
     pub inference: InferenceClient,
     pub llm: LlmClient,
+    pub compute: ComputeManager,
 }
 
 #[tokio::main]
@@ -65,27 +67,27 @@ async fn main() -> Result<()> {
         external_db,
         inference: InferenceClient::new(http.clone(), config.clone()),
         llm: LlmClient::new(llm_http, config.clone()),
+        compute: ComputeManager::new(&config),
         config: config.clone(),
     };
 
-    // Restore persisted system LLM settings from SurrealDB
+    // Restore persisted system LLM, Encoder & CPU/GPU Compute settings from SurrealDB
     let state_clone = state.clone();
     tokio::spawn(async move {
         for _ in 0..15 {
-            if let Ok(Some((prov, url, key, model))) = state_clone.db.get_system_llm_settings().await
-            {
-                state_clone
-                    .llm
-                    .update_runtime_config(prov.clone(), url.clone(), key, model.clone());
+            if let Ok(Some(saved_llm)) = state_clone.db.get_system_llm_runtime_config().await {
+                let applied = state_clone.llm.set_full_runtime_config(saved_llm);
                 info!(
                     "Restored persisted LLM configuration from SurrealDB -> Provider: {}, Model: {}",
-                    prov, model
+                    applied.llm_provider, applied.llm_model
                 );
+                state_clone.compute.restore_from_db(&state_clone).await;
                 showcases::detect_active_showcase_on_startup(&state_clone).await;
                 runpod::restore_runpod_settings_from_db(&state_clone).await;
                 break;
             }
             if state_clone.db.execute_sql("INFO FOR DB;").await.is_ok() {
+                state_clone.compute.restore_from_db(&state_clone).await;
                 showcases::detect_active_showcase_on_startup(&state_clone).await;
                 runpod::restore_runpod_settings_from_db(&state_clone).await;
                 break;
@@ -102,6 +104,23 @@ async fn main() -> Result<()> {
             get(chat::get_llm_config_handler).post(chat::update_llm_config_handler),
         )
         .route("/v1/llm/models", post(chat::discover_llm_models_handler))
+        .route(
+            "/v1/encoder/config",
+            get(compute::get_encoder_config_handler).post(compute::update_encoder_config_handler),
+        )
+        .route(
+            "/v1/encoder/models",
+            post(compute::discover_encoder_models_handler),
+        )
+        .route("/v1/encoder/probe", post(compute::probe_encoder_handler))
+        .route(
+            "/v1/compute/mode",
+            get(compute::get_compute_mode_handler).post(compute::switch_compute_mode_handler),
+        )
+        .route(
+            "/v1/compute/profiles",
+            post(compute::update_compute_profiles_handler),
+        )
         .route("/v1/runpod/status", get(runpod::get_runpod_status_handler))
         .route("/v1/runpod/gpus", get(runpod::list_runpod_gpus_handler))
         .route("/v1/runpod/config", post(runpod::save_runpod_config_handler))
@@ -161,12 +180,20 @@ async fn main() -> Result<()> {
 /// Health check endpoint (`/health`)
 async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     let llm_cfg = state.llm.get_runtime_config();
+    let enc_cfg = state.inference.get_runtime_config();
     Json(json!({
         "status": "ok",
         "service": "rust-rag-orchestrator",
+        "compute_mode": state.compute.get_active_mode(),
         "surreal_url": state.config.surreal_url,
         "llm_provider": llm_cfg.llm_provider,
         "llm_base_url": llm_cfg.llm_base_url,
         "llm_model": llm_cfg.llm_model,
+        "embed_provider": enc_cfg.embed_provider,
+        "embed_base_url": enc_cfg.embed_base_url,
+        "embed_model": enc_cfg.embed_model,
+        "embed_dim": enc_cfg.embed_dim,
+        "embed_batch_size": enc_cfg.embed_batch_size,
+        "rerank_provider": enc_cfg.rerank_provider,
     }))
 }

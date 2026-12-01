@@ -140,9 +140,23 @@ impl SurrealClient {
         Ok(results)
     }
 
-    /// Ensures the full Hybrid RAG (HNSW + BM25) & Knowledge Graph schema exists on `db_name`.
+    /// Ensures the full Hybrid RAG (HNSW + BM25) & Knowledge Graph schema exists on `db_name`
+    /// using the configured default embedding dimension.
     pub async fn ensure_rag_schema_on_db(&self, db_name: &str) -> Result<()> {
-        let schema_sql = r#"
+        self.ensure_rag_schema_on_db_with_dim(db_name, self.config.embedding_dim.max(1))
+            .await
+    }
+
+    /// Ensures the full Hybrid RAG (HNSW + BM25) & Knowledge Graph schema exists on `db_name`
+    /// with an explicit HNSW vector dimension (`embed_dim`).
+    pub async fn ensure_rag_schema_on_db_with_dim(
+        &self,
+        db_name: &str,
+        embed_dim: usize,
+    ) -> Result<()> {
+        let dim = embed_dim.max(1);
+        let schema_sql = format!(
+            r#"
 DEFINE ANALYZER IF NOT EXISTS rag_analyzer TOKENIZERS class, punct FILTERS lowercase, ascii, snowball(german), snowball(english);
 DEFINE TABLE IF NOT EXISTS document SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS title      ON TABLE document TYPE string;
@@ -161,7 +175,7 @@ DEFINE FIELD IF NOT EXISTS created_at  ON TABLE chunk TYPE datetime DEFAULT time
 DEFINE INDEX IF NOT EXISTS idx_chunk_doc_id    ON TABLE chunk FIELDS doc_id;
 DEFINE INDEX IF NOT EXISTS idx_chunk_doc_title ON TABLE chunk FIELDS doc_title;
 DEFINE INDEX IF NOT EXISTS idx_chunk_bm25 ON TABLE chunk FIELDS content FULLTEXT ANALYZER rag_analyzer BM25(1.2, 0.75) HIGHLIGHTS;
-DEFINE INDEX IF NOT EXISTS idx_chunk_embedding ON TABLE chunk FIELDS embedding HNSW DIMENSION 1024 DIST COSINE EFC 150 M 16;
+DEFINE INDEX IF NOT EXISTS idx_chunk_embedding ON TABLE chunk FIELDS embedding HNSW DIMENSION {dim} DIST COSINE EFC 150 M 16;
 DEFINE TABLE IF NOT EXISTS entity SCHEMAFULL;
 DEFINE FIELD IF NOT EXISTS name        ON TABLE entity TYPE string;
 DEFINE FIELD IF NOT EXISTS entity_type ON TABLE entity TYPE string;
@@ -171,9 +185,57 @@ DEFINE TABLE IF NOT EXISTS mentions TYPE RELATION IN chunk OUT entity;
 DEFINE TABLE IF NOT EXISTS relates_to TYPE RELATION IN entity OUT entity;
 DEFINE FIELD IF NOT EXISTS relation_type ON TABLE relates_to TYPE string DEFAULT 'related_to';
 DEFINE FIELD IF NOT EXISTS weight        ON TABLE relates_to TYPE float DEFAULT 1.0;
-"#;
-        self.execute_sql_on_db(db_name, schema_sql).await?;
+"#
+        );
+        self.execute_sql_on_db(db_name, &schema_sql).await?;
         Ok(())
+    }
+
+    /// Inspects the HNSW vector index dimension on the active project database.
+    /// - If `idx_chunk_embedding` already matches `target_dim`, returns `Ok((true, None))`.
+    /// - If the `chunk` table is empty, automatically recreates `idx_chunk_embedding` with `target_dim` and returns `Ok((true, None))`.
+    /// - If chunks already exist with a different HNSW dimension, leaves the index untouched and returns a descriptive warning.
+    pub async fn sync_hnsw_dimension_if_empty(
+        &self,
+        target_dim: usize,
+    ) -> Result<(bool, Option<String>)> {
+        let dim = target_dim.max(1);
+        let active_db = self.get_active_db();
+        let check_sql = "INFO FOR TABLE chunk; SELECT count() AS c FROM chunk GROUP ALL;";
+        let res = self.execute_sql_on_db(&active_db, check_sql).await?;
+
+        let current_dim = res
+            .first()
+            .and_then(|v| v.get("result"))
+            .and_then(|r| r.get("indexes"))
+            .and_then(|idx| idx.get("idx_chunk_embedding"))
+            .and_then(|s| s.as_str())
+            .and_then(parse_hnsw_dimension_from_def);
+
+        if current_dim == Some(dim) {
+            return Ok((true, None));
+        }
+
+        let chunk_count = extract_result_array(res.get(1))
+            .first()
+            .and_then(|v| v["c"].as_u64())
+            .unwrap_or(0);
+
+        if chunk_count == 0 {
+            let alter_sql = format!(
+                "REMOVE INDEX IF EXISTS idx_chunk_embedding ON TABLE chunk; DEFINE INDEX idx_chunk_embedding ON TABLE chunk FIELDS embedding HNSW DIMENSION {} DIST COSINE EFC 150 M 16;",
+                dim
+            );
+            self.execute_sql_on_db(&active_db, &alter_sql).await?;
+            return Ok((true, None));
+        }
+
+        let existing = current_dim.unwrap_or(self.config.embedding_dim);
+        let warning = format!(
+            "Achtung: Die aktive Datenbank '{}' enthält bereits {} Chunks mit HNSW-Dimension {}, während der Encoder auf Dimension {} steht. Für ein Modell mit anderer Vektor-Dimension bitte eine neue Projekt-DB anlegen.",
+            active_db, chunk_count, existing, dim
+        );
+        Ok((false, Some(warning)))
     }
 
     /// Lists all project databases in the namespace along with their document and chunk counts.
@@ -245,6 +307,16 @@ DEFINE FIELD IF NOT EXISTS weight        ON TABLE relates_to TYPE float DEFAULT 
 
     /// Creates (if not exists) and switches to a project database, initializing its HNSW + BM25 + Graph schema.
     pub async fn create_or_switch_project_database(&self, raw_name: &str) -> Result<String> {
+        self.create_or_switch_project_database_with_dim(raw_name, self.config.embedding_dim.max(1))
+            .await
+    }
+
+    /// Creates (if not exists) and switches to a project database using an explicit HNSW embedding dimension.
+    pub async fn create_or_switch_project_database_with_dim(
+        &self,
+        raw_name: &str,
+        embed_dim: usize,
+    ) -> Result<String> {
         let clean = sanitize_db_name(raw_name);
         if clean.is_empty() {
             anyhow::bail!("Ungültiger Datenbank-/Projektname.");
@@ -253,7 +325,8 @@ DEFINE FIELD IF NOT EXISTS weight        ON TABLE relates_to TYPE float DEFAULT 
         let _ = self
             .execute_sql_on_db(&self.config.surreal_db, &define_sql)
             .await;
-        self.ensure_rag_schema_on_db(&clean).await?;
+        self.ensure_rag_schema_on_db_with_dim(&clean, embed_dim)
+            .await?;
         self.set_active_db(&clean);
         let _ = self.save_active_project_db_setting(&clean).await;
         Ok(clean)
@@ -297,8 +370,23 @@ DEFINE FIELD IF NOT EXISTS weight        ON TABLE relates_to TYPE float DEFAULT 
     pub async fn get_system_llm_settings(
         &self,
     ) -> Result<Option<(String, String, Option<String>, String)>> {
+        if let Some(cfg) = self.get_system_llm_runtime_config().await? {
+            let key = if cfg.llm_api_key.is_empty() {
+                None
+            } else {
+                Some(cfg.llm_api_key)
+            };
+            return Ok(Some((cfg.llm_provider, cfg.llm_base_url, key, cfg.llm_model)));
+        }
+        Ok(None)
+    }
+
+    /// Loads the full persisted `LlmRuntimeConfig` (and restores `active_project_db`) from `system_settings:app`.
+    pub async fn get_system_llm_runtime_config(
+        &self,
+    ) -> Result<Option<crate::llm::LlmRuntimeConfig>> {
         let sql =
-            "SELECT llm_provider, llm_base_url, llm_api_key, llm_model, active_project_db FROM system_settings:app;";
+            "SELECT llm_provider, llm_base_url, llm_api_key, llm_api_key_enc, llm_model, ollama_num_gpu, enable_graph_extraction, active_project_db FROM system_settings:app;";
         let res = self
             .execute_sql_on_db(&self.config.surreal_db, sql)
             .await?;
@@ -323,16 +411,41 @@ DEFINE FIELD IF NOT EXISTS weight        ON TABLE relates_to TYPE float DEFAULT 
                         .unwrap_or_default()
                         .to_string();
                     let key = item
-                        .get("llm_api_key")
+                        .get("llm_api_key_enc")
                         .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
+                        .filter(|s| !s.is_empty())
+                        .map(|enc| crate::api::runpod::unseal_credential(enc, &self.config.surreal_pass))
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| {
+                            item.get("llm_api_key")
+                                .and_then(|v| v.as_str())
+                                .filter(|s| !s.is_empty())
+                                .map(|s| s.to_string())
+                        })
+                        .unwrap_or_else(|| self.config.llm_api_key.clone());
                     let model = item
                         .get("llm_model")
                         .and_then(|v| v.as_str())
                         .unwrap_or_default()
                         .to_string();
+                    let ollama_num_gpu = item
+                        .get("ollama_num_gpu")
+                        .and_then(|v| v.as_i64())
+                        .map(|n| n as i32)
+                        .or(self.config.ollama_num_gpu);
+                    let enable_graph_extraction = item
+                        .get("enable_graph_extraction")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(self.config.enable_graph_extraction);
                     if !prov.is_empty() && !model.is_empty() {
-                        return Ok(Some((prov, url, key, model)));
+                        return Ok(Some(crate::llm::LlmRuntimeConfig {
+                            llm_provider: prov,
+                            llm_base_url: url,
+                            llm_api_key: key,
+                            llm_model: model,
+                            ollama_num_gpu,
+                            enable_graph_extraction,
+                        }));
                     }
                 }
             }
@@ -348,20 +461,213 @@ DEFINE FIELD IF NOT EXISTS weight        ON TABLE relates_to TYPE float DEFAULT 
         api_key: Option<&str>,
         model: &str,
     ) -> Result<()> {
-        let key_json = match api_key {
-            Some(k) if !k.is_empty() => serde_json::to_string(k)?,
-            _ => "NONE".to_string(),
+        let cfg = crate::llm::LlmRuntimeConfig {
+            llm_provider: provider.to_string(),
+            llm_base_url: base_url.to_string(),
+            llm_api_key: api_key.unwrap_or_default().to_string(),
+            llm_model: model.to_string(),
+            ollama_num_gpu: None,
+            enable_graph_extraction: self.config.enable_graph_extraction,
+        };
+        self.save_system_llm_runtime_config(&cfg).await
+    }
+
+    /// Persists full `LlmRuntimeConfig` with encrypted API key (`llm_api_key_enc`) to `system_settings:app`.
+    pub async fn save_system_llm_runtime_config(
+        &self,
+        cfg: &crate::llm::LlmRuntimeConfig,
+    ) -> Result<()> {
+        let enc_key = if !cfg.llm_api_key.is_empty() {
+            crate::api::runpod::seal_credential(&cfg.llm_api_key, &self.config.surreal_pass)
+        } else {
+            String::new()
+        };
+        let num_gpu_sql = match cfg.ollama_num_gpu {
+            Some(n) => n.to_string(),
+            None => "NONE".to_string(),
         };
         let sql = format!(
-            "UPSERT system_settings:app SET llm_provider = {}, llm_base_url = {}, llm_model = {}, llm_api_key = {}, active_project_db = {}, updated_at = time::now();",
-            serde_json::to_string(provider)?,
-            serde_json::to_string(base_url)?,
-            serde_json::to_string(model)?,
-            key_json,
+            "UPSERT system_settings:app SET llm_provider = {}, llm_base_url = {}, llm_model = {}, llm_api_key = NONE, llm_api_key_enc = {}, ollama_num_gpu = {}, enable_graph_extraction = {}, active_project_db = {}, updated_at = time::now();",
+            serde_json::to_string(&cfg.llm_provider)?,
+            serde_json::to_string(&cfg.llm_base_url)?,
+            serde_json::to_string(&cfg.llm_model)?,
+            serde_json::to_string(&enc_key)?,
+            num_gpu_sql,
+            cfg.enable_graph_extraction,
             serde_json::to_string(&self.get_active_db())?
         );
         self.execute_sql_on_db(&self.config.surreal_db, &sql).await?;
         Ok(())
+    }
+
+    /// Persists the active `EncoderRuntimeConfig` with encrypted API keys to `system_settings:encoder`.
+    pub async fn save_system_encoder_settings(
+        &self,
+        cfg: &crate::ingestion::EncoderRuntimeConfig,
+    ) -> Result<()> {
+        let secret = &self.config.surreal_pass;
+        let embed_key_enc = if !cfg.embed_api_key.is_empty() {
+            crate::api::runpod::seal_credential(&cfg.embed_api_key, secret)
+        } else {
+            String::new()
+        };
+        let rerank_key_enc = if !cfg.rerank_api_key.is_empty() {
+            crate::api::runpod::seal_credential(&cfg.rerank_api_key, secret)
+        } else {
+            String::new()
+        };
+        let num_gpu_sql = match cfg.embed_ollama_num_gpu {
+            Some(n) => n.to_string(),
+            None => "NONE".to_string(),
+        };
+        let sql = format!(
+            "UPSERT system_settings:encoder SET embed_provider = {}, embed_base_url = {}, embed_api_key_enc = {}, embed_model = {}, embed_dim = {}, embed_batch_size = {}, embed_ollama_num_gpu = {}, rerank_provider = {}, rerank_url = {}, rerank_fast_url = {}, rerank_api_key_enc = {}, reranker_model = {}, reranker_fast_model = {}, updated_at = time::now();",
+            serde_json::to_string(&cfg.embed_provider)?,
+            serde_json::to_string(&cfg.embed_base_url)?,
+            serde_json::to_string(&embed_key_enc)?,
+            serde_json::to_string(&cfg.embed_model)?,
+            cfg.embed_dim.max(1),
+            cfg.embed_batch_size.clamp(1, 512),
+            num_gpu_sql,
+            serde_json::to_string(&cfg.rerank_provider)?,
+            serde_json::to_string(&cfg.rerank_url)?,
+            serde_json::to_string(&cfg.rerank_fast_url)?,
+            serde_json::to_string(&rerank_key_enc)?,
+            serde_json::to_string(&cfg.reranker_model)?,
+            serde_json::to_string(&cfg.reranker_fast_model)?,
+        );
+        self.execute_sql_on_db(&self.config.surreal_db, &sql).await?;
+        Ok(())
+    }
+
+    /// Loads persisted `EncoderRuntimeConfig` from `system_settings:encoder`.
+    pub async fn get_system_encoder_settings(
+        &self,
+    ) -> Result<Option<crate::ingestion::EncoderRuntimeConfig>> {
+        let sql = "SELECT * FROM system_settings:encoder;";
+        let res = self
+            .execute_sql_on_db(&self.config.surreal_db, sql)
+            .await?;
+        let arr = extract_result_array(res.first());
+        let Some(item) = arr.first() else {
+            return Ok(None);
+        };
+        let Some(embed_base_url) = item
+            .get("embed_base_url")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let secret = &self.config.surreal_pass;
+        let embed_api_key = item
+            .get("embed_api_key_enc")
+            .and_then(|v| v.as_str())
+            .map(|s| crate::api::runpod::unseal_credential(s, secret))
+            .unwrap_or_default();
+        let rerank_api_key = item
+            .get("rerank_api_key_enc")
+            .and_then(|v| v.as_str())
+            .map(|s| crate::api::runpod::unseal_credential(s, secret))
+            .unwrap_or_default();
+
+        let defaults = crate::ingestion::EncoderRuntimeConfig::from_app_config(&self.config);
+        Ok(Some(crate::ingestion::EncoderRuntimeConfig {
+            embed_provider: item
+                .get("embed_provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&defaults.embed_provider)
+                .to_string(),
+            embed_base_url: embed_base_url.to_string(),
+            embed_api_key,
+            embed_model: item
+                .get("embed_model")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&defaults.embed_model)
+                .to_string(),
+            embed_dim: item
+                .get("embed_dim")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(defaults.embed_dim),
+            embed_batch_size: item
+                .get("embed_batch_size")
+                .and_then(|v| v.as_u64())
+                .map(|n| n as usize)
+                .unwrap_or(defaults.embed_batch_size),
+            embed_ollama_num_gpu: item
+                .get("embed_ollama_num_gpu")
+                .and_then(|v| v.as_i64())
+                .map(|n| n as i32),
+            rerank_provider: item
+                .get("rerank_provider")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&defaults.rerank_provider)
+                .to_string(),
+            rerank_url: item
+                .get("rerank_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&defaults.rerank_url)
+                .to_string(),
+            rerank_fast_url: item
+                .get("rerank_fast_url")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&defaults.rerank_fast_url)
+                .to_string(),
+            rerank_api_key,
+            reranker_model: item
+                .get("reranker_model")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&defaults.reranker_model)
+                .to_string(),
+            reranker_fast_model: item
+                .get("reranker_fast_model")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&defaults.reranker_fast_model)
+                .to_string(),
+        }))
+    }
+
+    /// Persists the active compute mode (`cpu` | `gpu` | `custom`) and encrypted serialized CPU/GPU profile payload
+    /// into `system_settings:compute`.
+    pub async fn save_system_compute_blob(&self, active_mode: &str, plain_json: &str) -> Result<()> {
+        let sealed = crate::api::runpod::seal_credential(plain_json, &self.config.surreal_pass);
+        let sql = format!(
+            "UPSERT system_settings:compute SET active_mode = {}, profiles_enc = {}, updated_at = time::now();",
+            serde_json::to_string(active_mode)?,
+            serde_json::to_string(&sealed)?,
+        );
+        self.execute_sql_on_db(&self.config.surreal_db, &sql).await?;
+        Ok(())
+    }
+
+    /// Loads `(active_mode, plain_profiles_json)` from `system_settings:compute`.
+    pub async fn get_system_compute_blob(&self) -> Result<Option<(String, String)>> {
+        let sql = "SELECT active_mode, profiles_enc FROM system_settings:compute;";
+        let res = self
+            .execute_sql_on_db(&self.config.surreal_db, sql)
+            .await?;
+        let arr = extract_result_array(res.first());
+        let Some(item) = arr.first() else {
+            return Ok(None);
+        };
+        let mode = item
+            .get("active_mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("cpu")
+            .to_string();
+        let enc = item
+            .get("profiles_enc")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        if enc.is_empty() {
+            return Ok(None);
+        }
+        let plain = crate::api::runpod::unseal_credential(enc, &self.config.surreal_pass);
+        if plain.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some((mode, plain)))
     }
 
     /// Exports the currently active SurrealDB project database (`GET /export`) as a `.surql` dump,
@@ -575,4 +881,16 @@ pub(crate) fn sanitize_key(input: &str) -> String {
     } else {
         sanitized
     }
+}
+
+fn parse_hnsw_dimension_from_def(def: &str) -> Option<usize> {
+    let tokens: Vec<&str> = def.split_whitespace().collect();
+    for window in tokens.windows(2) {
+        if window[0].eq_ignore_ascii_case("DIMENSION") {
+            if let Ok(dim) = window[1].trim_matches(';').parse::<usize>() {
+                return Some(dim);
+            }
+        }
+    }
+    None
 }

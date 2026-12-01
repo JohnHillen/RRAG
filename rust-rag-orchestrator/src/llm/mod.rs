@@ -16,13 +16,94 @@ pub struct LlmRuntimeConfig {
     pub llm_base_url: String,
     pub llm_api_key: String,
     pub llm_model: String,
+    #[serde(default)]
+    pub ollama_num_gpu: Option<i32>,
+    #[serde(default)]
+    pub enable_graph_extraction: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LlmConfigPatch {
+    #[serde(default)]
+    pub llm_provider: Option<String>,
+    #[serde(default)]
+    pub llm_base_url: Option<String>,
+    #[serde(default)]
+    pub llm_api_key: Option<String>,
+    #[serde(default)]
+    pub llm_model: Option<String>,
+    /// Optional Ollama GPU layer count (`0` = pure CPU, `> 0` = explicit GPU layers, `< 0` = reset to default/all GPU layers).
+    #[serde(default)]
+    pub ollama_num_gpu: Option<i32>,
+    #[serde(default)]
+    pub enable_graph_extraction: Option<bool>,
+}
+
+impl LlmRuntimeConfig {
+    pub fn from_app_config(config: &AppConfig) -> Self {
+        Self {
+            llm_provider: config.llm_provider.clone(),
+            llm_base_url: normalize_docker_localhost(&config.llm_base_url),
+            llm_api_key: config.llm_api_key.clone(),
+            llm_model: config.llm_model.clone(),
+            ollama_num_gpu: config.ollama_num_gpu,
+            enable_graph_extraction: config.enable_graph_extraction,
+        }
+    }
+
+    pub fn apply_patch(&mut self, patch: LlmConfigPatch) {
+        if let Some(prov) = patch.llm_provider {
+            let t = prov.trim();
+            if !t.is_empty() {
+                self.llm_provider = t.to_string();
+            }
+        }
+        if let Some(url) = patch.llm_base_url {
+            let t = url.trim();
+            if !t.is_empty() {
+                self.llm_base_url = normalize_docker_localhost(t);
+            }
+        }
+        if let Some(k) = patch.llm_api_key {
+            if !k.is_empty() {
+                self.llm_api_key = k;
+            }
+        }
+        if let Some(m) = patch.llm_model {
+            let t = m.trim();
+            if !t.is_empty() {
+                self.llm_model = t.to_string();
+            }
+        }
+        if let Some(ng) = patch.ollama_num_gpu {
+            if ng < 0 {
+                self.ollama_num_gpu = None;
+            } else {
+                self.ollama_num_gpu = Some(ng);
+            }
+        }
+        if let Some(ge) = patch.enable_graph_extraction {
+            self.enable_graph_extraction = ge;
+        }
+    }
+
+    pub fn to_public_json(&self) -> Value {
+        let has_key = !self.llm_api_key.is_empty() && self.llm_api_key != "ollama";
+        serde_json::json!({
+            "llm_provider": self.llm_provider,
+            "llm_base_url": self.llm_base_url,
+            "llm_model": self.llm_model,
+            "has_api_key": has_key,
+            "ollama_num_gpu": self.ollama_num_gpu,
+            "enable_graph_extraction": self.enable_graph_extraction,
+        })
+    }
 }
 
 #[derive(Clone)]
 pub struct LlmClient {
     pub(crate) http: Client,
     pub(crate) runtime_cfg: Arc<RwLock<LlmRuntimeConfig>>,
-    pub(crate) enable_graph_extraction: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,16 +136,10 @@ pub struct ExtractedRelation {
 
 impl LlmClient {
     pub fn new(http: Client, config: AppConfig) -> Self {
-        let initial_cfg = LlmRuntimeConfig {
-            llm_provider: config.llm_provider.clone(),
-            llm_base_url: normalize_docker_localhost(&config.llm_base_url),
-            llm_api_key: config.llm_api_key.clone(),
-            llm_model: config.llm_model.clone(),
-        };
+        let initial_cfg = LlmRuntimeConfig::from_app_config(&config);
         Self {
             http,
             runtime_cfg: Arc::new(RwLock::new(initial_cfg)),
-            enable_graph_extraction: config.enable_graph_extraction,
         }
     }
 
@@ -78,7 +153,29 @@ impl LlmClient {
                 llm_base_url: "http://host.docker.internal:11434/v1".into(),
                 llm_api_key: "ollama".into(),
                 llm_model: "qwen2.5:7b".into(),
+                ollama_num_gpu: None,
+                enable_graph_extraction: false,
             })
+    }
+
+    /// Replaces the entire LLM runtime configuration atomically (e.g. when switching CPU/GPU profiles).
+    pub fn set_full_runtime_config(&self, mut next: LlmRuntimeConfig) -> LlmRuntimeConfig {
+        if !next.llm_base_url.trim().is_empty() {
+            next.llm_base_url = normalize_docker_localhost(next.llm_base_url.trim());
+        }
+        let mut guard = self.runtime_cfg.write().unwrap();
+        if next.llm_api_key.is_empty() && !guard.llm_api_key.is_empty() {
+            next.llm_api_key = guard.llm_api_key.clone();
+        }
+        *guard = next.clone();
+        next
+    }
+
+    /// Applies a partial patch to the active LLM runtime configuration.
+    pub fn apply_patch(&self, patch: LlmConfigPatch) -> LlmRuntimeConfig {
+        let mut guard = self.runtime_cfg.write().unwrap();
+        guard.apply_patch(patch);
+        guard.clone()
     }
 
     /// Dynamically updates provider, server URL, API key, and active model at runtime.
@@ -89,22 +186,26 @@ impl LlmClient {
         api_key: Option<String>,
         model: String,
     ) -> LlmRuntimeConfig {
-        let mut guard = self.runtime_cfg.write().unwrap();
-        if !provider.trim().is_empty() {
-            guard.llm_provider = provider.trim().to_string();
-        }
-        if !base_url.trim().is_empty() {
-            guard.llm_base_url = normalize_docker_localhost(base_url.trim());
-        }
-        if let Some(k) = api_key {
-            if !k.is_empty() {
-                guard.llm_api_key = k;
-            }
-        }
-        if !model.trim().is_empty() {
-            guard.llm_model = model.trim().to_string();
-        }
-        guard.clone()
+        self.apply_patch(LlmConfigPatch {
+            llm_provider: if provider.trim().is_empty() {
+                None
+            } else {
+                Some(provider)
+            },
+            llm_base_url: if base_url.trim().is_empty() {
+                None
+            } else {
+                Some(base_url)
+            },
+            llm_api_key: api_key.filter(|k| !k.is_empty()),
+            llm_model: if model.trim().is_empty() {
+                None
+            } else {
+                Some(model)
+            },
+            ollama_num_gpu: None,
+            enable_graph_extraction: None,
+        })
     }
 
     /// Live discovers available models from the target LLM server.
@@ -338,7 +439,7 @@ impl LlmClient {
         Vec<(String, String, String)>,
     )> {
         let cfg = self.get_runtime_config();
-        let should_extract = force_extract.unwrap_or(self.enable_graph_extraction);
+        let should_extract = force_extract.unwrap_or(cfg.enable_graph_extraction);
         if !should_extract || cfg.llm_provider == "none" {
             return Ok((vec![], vec![]));
         }
