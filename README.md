@@ -14,7 +14,10 @@ Once the stack is running, all settings are controlled directly inside the web i
 - **🔍 RAG & Retrieval**:
   - Toggle Hybrid Search (`HNSW Vector + BM25 Full-Text + Reciprocal Rank Fusion`), select the Cross-Encoder Reranker (`⚡ Fast mmarco-mMiniLMv2`, `🎯 High Precision bge-reranker-v2-m3`, or `🚫 Off`), and adjust **Top-N Chunks** (`1`–`10`), **Context Window** (`4k`–`64k` tokens), **Temperature** (`0.0`–`1.5`), and **Reasoning Mode** (`🧠 Thinking ON` / `⚡ Fast`) at any time—even mid-conversation.
 - **🤖 Language Model (LLM)**:
-  - Switch live at runtime between **Local Ollama / vLLM / llama.cpp / LM Studio**, **RunPod Cloud GPUs**, **OpenAI**, **Google Gemini**, and **Anthropic Claude** with 1-click live model discovery (`POST /v1/llm/models`).
+  - Switch live at runtime between **Local Ollama / vLLM / llama.cpp / LM Studio**, **RunPod Cloud GPUs**, **OpenAI**, **Google Gemini**, and **Anthropic Claude** with 1-click live model discovery (`POST /v1/llm/models`), optional Ollama GPU-layer control (`ollama_num_gpu`), and live GraphRAG extraction toggling.
+- **⚡ Generic Encoder & Live CPU ↔ GPU Mode Switching**:
+  - Reconfigure both the **Embedding Encoder** (`tei` `/embed`, `openai_compatible` `/v1/embeddings` for vLLM/Infinity/Jina/OpenAI, or `ollama` `/api/embed`, including batch size, vector dimension, and encrypted API keys) and the **Cross-Encoder Rerankers** (`tei` `/rerank`, `openai_compatible` `/v1/rerank`, or `none`) at runtime via `GET/POST /v1/encoder/config` and `POST /v1/encoder/probe`.
+  - Run RRAG permanently on a low-cost **CPU server** (`cpu` profile) and switch live to an external **GPU endpoint** (`gpu` profile) for large multi-file batches via 1-click UI toggle or `POST /v1/compute/mode`.
 - **🚀 Built-in RunPod GPU Cloud Manager**:
   - **Live RunPod GPU Catalog (`GET /v1/runpod/gpus`)**: Queries RunPod's official REST API v2 catalog (`/v2/catalog/gpus?include=AVAILABILITY&product=POD`, with automatic GraphQL fallback) in real time to display a full dropdown of all ~45 GPU types (`NVIDIA A40 48 GB`, `RTX A6000 48 GB`, `RTX 4090 24 GB`, `RTX 3090 24 GB`, `L40S 48 GB`, `A100 80 GB`, `H100`, etc.) with live **Community Cloud & Secure Cloud hourly prices** and real-time **stock availability (`🟢` / `⚪`)**.
   - **1-Click Single-Pod Deployment (`LLM + GPU Embedding`)**: Automatically provisions a RunPod GPU pod, installs and loads your chosen Ollama model (e.g. `qwen3:8b`, `qwen3:14b`, `qwen3:32b`, `deepseek-r1:14b`, `deepseek-r1:32b`) alongside an FP16 CUDA `BAAI/bge-m3` embedding server (`~1.2 GB VRAM`), opens an encrypted SSH port-forwarding tunnel (`:11435` & `:18081`), and switches the Chat UI to the cloud GPU.
@@ -159,8 +162,13 @@ By default, the stack starts with a clean knowledge base. If you want to explore
 | `/v1/db/projects/:db_name` | `DELETE` | Delete a secondary project database |
 | `/v1/db/export` | `GET` | Download a `.surql` snapshot of the currently active project database |
 | `/v1/db/import` | `POST` | Import a `.surql` backup into the active project database (`merge` or `replace`) |
-| `/v1/llm/config` | `GET` / `POST` | Read or update the active LLM provider, base URL, API key, and model at runtime |
+| `/v1/llm/config` | `GET` / `POST` | Read or update the active LLM provider, base URL, API key, `ollama_num_gpu`, and model at runtime |
 | `/v1/llm/models` | `POST` | Discover available models from the configured LLM endpoint |
+| `/v1/encoder/config` | `GET` / `POST` | Read or update the active Embedding & Cross-Encoder Reranker provider, URLs, API keys, model, dimension, and batch size at runtime |
+| `/v1/encoder/models` | `POST` | Discover available embedding models and device info from an Encoder endpoint |
+| `/v1/encoder/probe` | `POST` | Execute a live embedding & reranker test, detect vector dimension, and verify SurrealDB HNSW compatibility |
+| `/v1/compute/mode` | `GET` / `POST` | Read or switch live at runtime between `cpu` and `gpu` compute profiles (Encoder + optional LLM) |
+| `/v1/compute/profiles` | `POST` | Save or snapshot custom `cpu` and `gpu` compute profiles (encrypted in SurrealDB) |
 | `/v1/runpod/status` | `GET` | Live RunPod GPU pod status, SSH tunnel health, and active endpoints |
 | `/v1/runpod/gpus` | `GET` | Live RunPod GPU catalog with real-time Secure/Community Cloud pricing & stock status |
 | `/v1/runpod/config` | `POST` | Verify and store encrypted RunPod API key & SSH private key / passphrase |
