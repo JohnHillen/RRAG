@@ -1529,7 +1529,7 @@ fn App() -> impl IntoView {
 
     let (backend_info, set_backend_info) = create_signal("Verbinde...".to_string());
     let (show_llm_modal, set_show_llm_modal) = create_signal(false);
-    // Aktiver Menüpunkt im Einstellungs-Menü: "rag" | "llm" | "runpod" | "system"
+    // Aktiver Menüpunkt im Einstellungs-Menü: "rag" | "llm" | "compute" | "runpod" | "backup" | "system"
     let (settings_tab, set_settings_tab) = create_signal("rag".to_string());
     let (llm_provider_sig, set_llm_provider_sig) = create_signal(initial_llm_prov);
     let (llm_base_url_sig, set_llm_base_url_sig) = create_signal(initial_llm_url);
@@ -1537,10 +1537,46 @@ fn App() -> impl IntoView {
     let (show_api_key, set_show_api_key) = create_signal(false);
     let (llm_has_saved_key, set_llm_has_saved_key) = create_signal(false);
     let (llm_model_sig, set_llm_model_sig) = create_signal(initial_llm_model.clone());
+    let (llm_ollama_num_gpu_sig, set_llm_ollama_num_gpu_sig) = create_signal(-1i32);
+    let (llm_graph_extract_sig, set_llm_graph_extract_sig) = create_signal(false);
     let (available_models, set_available_models) =
         create_signal(vec![initial_llm_model]);
     let (llm_config_status, set_llm_config_status) = create_signal(String::new());
     let (is_discovering_models, set_is_discovering_models) = create_signal(false);
+
+    // --- Generic Encoder (Embedding + Cross-Encoder Reranker) & CPU/GPU Compute Mode Signals ---
+    let (compute_mode_sig, set_compute_mode_sig) = create_signal("cpu".to_string());
+    let (is_switching_compute, set_is_switching_compute) = create_signal(false);
+    let (embed_provider_sig, set_embed_provider_sig) = create_signal("tei".to_string());
+    let (embed_base_url_sig, set_embed_base_url_sig) =
+        create_signal("http://tei-embed:80".to_string());
+    let (embed_api_key_sig, set_embed_api_key_sig) = create_signal(String::new());
+    let (show_embed_api_key, set_show_embed_api_key) = create_signal(false);
+    let (embed_has_saved_key, set_embed_has_saved_key) = create_signal(false);
+    let (embed_model_sig, set_embed_model_sig) = create_signal("BAAI/bge-m3".to_string());
+    let (embed_dim_sig, set_embed_dim_sig) = create_signal(1024usize);
+    let (embed_batch_size_sig, set_embed_batch_size_sig) = create_signal(16usize);
+    let (embed_available_models, set_embed_available_models) =
+        create_signal(vec!["BAAI/bge-m3".to_string()]);
+    let (is_discovering_embed_models, set_is_discovering_embed_models) = create_signal(false);
+    let (rerank_provider_sig, set_rerank_provider_sig) = create_signal("tei".to_string());
+    let (rerank_url_sig, set_rerank_url_sig) = create_signal("http://tei-rerank:80".to_string());
+    let (rerank_fast_url_sig, set_rerank_fast_url_sig) =
+        create_signal("http://tei-rerank-fast:80".to_string());
+    let (rerank_api_key_sig, set_rerank_api_key_sig) = create_signal(String::new());
+    let (rerank_has_saved_key, set_rerank_has_saved_key) = create_signal(false);
+    let (reranker_model_sig, set_reranker_model_sig) =
+        create_signal("BAAI/bge-reranker-v2-m3".to_string());
+    let (reranker_fast_model_sig, set_reranker_fast_model_sig) =
+        create_signal("cross-encoder/mmarco-mMiniLMv2-L12-H384-v1".to_string());
+    let (cpu_profile_summary, set_cpu_profile_summary) =
+        create_signal("tei @ http://tei-embed:80 (Batch 16)".to_string());
+    let (gpu_profile_summary, set_gpu_profile_summary) =
+        create_signal("tei @ http://tei-embed:80 (Batch 64)".to_string());
+    let (cpu_switch_llm_sig, set_cpu_switch_llm_sig) = create_signal(true);
+    let (gpu_switch_llm_sig, set_gpu_switch_llm_sig) = create_signal(true);
+    let (encoder_config_status, set_encoder_config_status) = create_signal(String::new());
+    let (is_probing_encoder, set_is_probing_encoder) = create_signal(false);
 
     // --- RunPod Cloud GPU Manager Signals ---
     let (rp_phase, set_rp_phase) = create_signal("idle".to_string());
@@ -1667,29 +1703,44 @@ fn App() -> impl IntoView {
                         models.insert(0, model.clone());
                     }
 
-                    // If server is currently running a RunPod tunnel (:11435), always use the server's active RunPod LLM
+                    let server_compute_mode = json["active_compute_mode"]
+                        .as_str()
+                        .unwrap_or("cpu")
+                        .to_string();
+                    set_compute_mode_sig.set(server_compute_mode.clone());
+                    set_llm_ollama_num_gpu_sig.set(
+                        json["ollama_num_gpu"]
+                            .as_i64()
+                            .map(|n| n as i32)
+                            .unwrap_or(-1),
+                    );
+                    set_llm_graph_extract_sig
+                        .set(json["enable_graph_extraction"].as_bool().unwrap_or(false));
+
+                    // If server is currently running a RunPod tunnel (:11435) or in GPU mode, always keep the server's active LLM
                     let current_storage_model = load_llm_pref_from_storage();
-                    let (eff_prov, eff_url, eff_mod) = if base_url.contains(":11435") {
-                        (provider, base_url, model)
-                    } else {
-                        match current_storage_model {
-                            Some((p, u, m)) if m != model && !u.contains(":11435") => {
-                                let payload = serde_json::json!({
-                                    "llm_provider": p,
-                                    "llm_base_url": u,
-                                    "llm_model": m
-                                });
-                                let _ = Request::post("/v1/llm/config")
-                                    .header("Content-Type", "application/json")
-                                    .body(payload.to_string())
-                                    .unwrap()
-                                    .send()
-                                    .await;
-                                (p, u, m)
+                    let (eff_prov, eff_url, eff_mod) =
+                        if base_url.contains(":11435") || server_compute_mode == "gpu" {
+                            (provider, base_url, model)
+                        } else {
+                            match current_storage_model {
+                                Some((p, u, m)) if m != model && !u.contains(":11435") => {
+                                    let payload = serde_json::json!({
+                                        "llm_provider": p,
+                                        "llm_base_url": u,
+                                        "llm_model": m
+                                    });
+                                    let _ = Request::post("/v1/llm/config")
+                                        .header("Content-Type", "application/json")
+                                        .body(payload.to_string())
+                                        .unwrap()
+                                        .send()
+                                        .await;
+                                    (p, u, m)
+                                }
+                                _ => (provider, base_url, model),
                             }
-                            _ => (provider, base_url, model),
-                        }
-                    };
+                        };
 
                     if !models.contains(&eff_mod) {
                         models.insert(0, eff_mod.clone());
@@ -1831,8 +1882,169 @@ fn App() -> impl IntoView {
         });
     };
 
+    let apply_encoder_json = move |enc: &serde_json::Value| {
+        if let Some(p) = enc["embed_provider"].as_str().filter(|s| !s.is_empty()) {
+            set_embed_provider_sig.set(p.to_string());
+        }
+        if let Some(u) = enc["embed_base_url"].as_str().filter(|s| !s.is_empty()) {
+            set_embed_base_url_sig.set(u.to_string());
+        }
+        set_embed_has_saved_key.set(enc["has_embed_api_key"].as_bool().unwrap_or(false));
+        if let Some(m) = enc["embed_model"].as_str().filter(|s| !s.is_empty()) {
+            let m_str = m.to_string();
+            set_embed_model_sig.set(m_str.clone());
+            set_embed_available_models.update(|list| {
+                if !list.iter().any(|x| x.eq_ignore_ascii_case(&m_str)) {
+                    list.insert(0, m_str);
+                }
+            });
+        }
+        if let Some(d) = enc["embed_dim"].as_u64() {
+            set_embed_dim_sig.set(d as usize);
+        }
+        if let Some(bs) = enc["embed_batch_size"].as_u64() {
+            set_embed_batch_size_sig.set(bs as usize);
+        }
+        if let Some(rp) = enc["rerank_provider"].as_str().filter(|s| !s.is_empty()) {
+            set_rerank_provider_sig.set(rp.to_string());
+        }
+        if let Some(ru) = enc["rerank_url"].as_str() {
+            set_rerank_url_sig.set(ru.to_string());
+        }
+        if let Some(rfu) = enc["rerank_fast_url"].as_str() {
+            set_rerank_fast_url_sig.set(rfu.to_string());
+        }
+        set_rerank_has_saved_key.set(enc["has_rerank_api_key"].as_bool().unwrap_or(false));
+        if let Some(rm) = enc["reranker_model"].as_str() {
+            set_reranker_model_sig.set(rm.to_string());
+        }
+        if let Some(rfm) = enc["reranker_fast_model"].as_str() {
+            set_reranker_fast_model_sig.set(rfm.to_string());
+        }
+    };
+
+    let apply_compute_json = move |json: &serde_json::Value| {
+        if let Some(m) = json["active_mode"].as_str().filter(|s| !s.is_empty()) {
+            set_compute_mode_sig.set(m.to_string());
+        }
+        if json["active_encoder"].is_object() {
+            apply_encoder_json(&json["active_encoder"]);
+        }
+        if json["active_llm"].is_object() {
+            let l = &json["active_llm"];
+            if let Some(p) = l["llm_provider"].as_str().filter(|s| !s.is_empty()) {
+                set_llm_provider_sig.set(p.to_string());
+            }
+            if let Some(u) = l["llm_base_url"].as_str().filter(|s| !s.is_empty()) {
+                set_llm_base_url_sig.set(u.to_string());
+            }
+            if let Some(m) = l["llm_model"].as_str().filter(|s| !s.is_empty()) {
+                set_llm_model_sig.set(m.to_string());
+            }
+            set_llm_has_saved_key.set(l["has_api_key"].as_bool().unwrap_or(false));
+            set_llm_ollama_num_gpu_sig.set(
+                l["ollama_num_gpu"]
+                    .as_i64()
+                    .map(|n| n as i32)
+                    .unwrap_or(-1),
+            );
+            set_llm_graph_extract_sig
+                .set(l["enable_graph_extraction"].as_bool().unwrap_or(false));
+        }
+        let format_prof_summary = |prof: &serde_json::Value| -> String {
+            let e = &prof["encoder"];
+            let l = &prof["llm"];
+            let sw = prof["switch_llm"].as_bool().unwrap_or(true);
+            let ep = e["embed_provider"].as_str().unwrap_or("tei");
+            let eu = e["embed_base_url"].as_str().unwrap_or("-");
+            let em = e["embed_model"].as_str().unwrap_or("-");
+            let bs = e["embed_batch_size"].as_u64().unwrap_or(16);
+            if sw {
+                let lm = l["llm_model"].as_str().unwrap_or("-");
+                let lu = l["llm_base_url"].as_str().unwrap_or("-");
+                format!(
+                    "Encoder: {} ({}) @ {} [Batch {}] · LLM: {} @ {}",
+                    em, ep, eu, bs, lm, lu
+                )
+            } else {
+                format!(
+                    "Encoder: {} ({}) @ {} [Batch {}] · LLM: unverändert",
+                    em, ep, eu, bs
+                )
+            }
+        };
+        if json["cpu_profile"].is_object() {
+            set_cpu_profile_summary.set(format_prof_summary(&json["cpu_profile"]));
+            set_cpu_switch_llm_sig.set(json["cpu_profile"]["switch_llm"].as_bool().unwrap_or(true));
+        }
+        if json["gpu_profile"].is_object() {
+            set_gpu_profile_summary.set(format_prof_summary(&json["gpu_profile"]));
+            set_gpu_switch_llm_sig.set(json["gpu_profile"]["switch_llm"].as_bool().unwrap_or(true));
+        }
+    };
+
+    let load_compute_config = move || {
+        spawn_local(async move {
+            if let Ok(resp) = Request::get("/v1/compute/mode").send().await {
+                if let Ok(json) = resp.json::<serde_json::Value>().await {
+                    apply_compute_json(&json);
+                }
+            }
+        });
+    };
+
+    let switch_compute_mode_live = move |target_mode: &'static str| {
+        if is_switching_compute.get_untracked() {
+            return;
+        }
+        set_is_switching_compute.set(true);
+        spawn_local(async move {
+            let payload = serde_json::json!({ "mode": target_mode });
+            match Request::post("/v1/compute/mode")
+                .header("Content-Type", "application/json")
+                .body(payload.to_string())
+                .unwrap()
+                .send()
+                .await
+            {
+                Ok(resp) if resp.ok() => {
+                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                        apply_compute_json(&json);
+                        let warn_suffix = json["dimension_warning"]
+                            .as_str()
+                            .map(|w| format!(" ⚠️ {}", w))
+                            .unwrap_or_default();
+                        let msg = if is_en() {
+                            format!(
+                                "✅ Switched active compute profile to '{}' mode!{}",
+                                target_mode.to_uppercase(),
+                                warn_suffix
+                            )
+                        } else {
+                            format!(
+                                "✅ Aktives Profil auf '{}-Modus' umgeschaltet!{}",
+                                target_mode.to_uppercase(),
+                                warn_suffix
+                            )
+                        };
+                        set_encoder_config_status.set(msg);
+                    }
+                }
+                _ => {
+                    set_encoder_config_status.set(if is_en() {
+                        "❌ Error switching CPU/GPU compute mode.".to_string()
+                    } else {
+                        "❌ Fehler beim Umschalten des CPU/GPU-Modus.".to_string()
+                    });
+                }
+            }
+            set_is_switching_compute.set(false);
+        });
+    };
+
     create_effect(move |_| {
         load_llm_config();
+        load_compute_config();
         refresh_runpod_status();
         refresh_project_databases();
         refresh_documents();
@@ -3532,9 +3744,11 @@ fn App() -> impl IntoView {
                         <button
                             class="btn btn-secondary"
                             style="padding: 0.35rem 0.75rem; font-size: 0.76rem; display: flex; align-items: center; gap: 0.5rem; border-radius: 999px;"
-                            title=move || if is_en() { "Click to configure RAG, Reranker, Context Window & LLM settings" } else { "Klicken, um RAG-, Reranker-, Kontextfenster- und LLM-Einstellungen anzupassen" }
+                            title=move || if is_en() { "Click to configure RAG, Encoder, CPU/GPU Mode & LLM settings" } else { "Klicken, um RAG-, Encoder-, CPU/GPU-Modus- und LLM-Einstellungen anzupassen" }
                             on:click=move |_| {
                                 set_llm_config_status.set(String::new());
+                                set_encoder_config_status.set(String::new());
+                                load_compute_config();
                                 refresh_runpod_status();
                                 set_show_llm_modal.set(true);
                             }
@@ -3545,6 +3759,18 @@ fn App() -> impl IntoView {
                                     (true, false) => "🟢 RAG aktiv",
                                     (false, true) => "⚪ RAG off",
                                     (false, false) => "⚪ RAG aus",
+                                }}
+                            </span>
+                            <span style="color:#475569;">"|"</span>
+                            <span style=move || if compute_mode_sig.get() == "gpu" {
+                                "background: rgba(16, 185, 129, 0.22); border: 1px solid #34d399; color: #a7f3d0; font-weight: 700; padding: 0.14rem 0.52rem; border-radius: 999px;"
+                            } else {
+                                "background: rgba(51, 65, 85, 0.55); border: 1px solid #64748b; color: #cbd5e1; font-weight: 600; padding: 0.14rem 0.52rem; border-radius: 999px;"
+                            }>
+                                {move || match compute_mode_sig.get().as_str() {
+                                    "gpu" => "⚡ GPU".to_string(),
+                                    "custom" => "🔧 Custom".to_string(),
+                                    _ => "🖥️ CPU".to_string(),
                                 }}
                             </span>
                             <span style="color:#475569;">"|"</span>
@@ -4122,7 +4348,49 @@ fn App() -> impl IntoView {
                                         "📚 Wissen in SurrealDB einspeisen"
                                     }}
                                 </h2>
-                                <div style="display:flex; align-items:center; gap:0.5rem;">
+                                <div style="display:flex; align-items:center; gap:0.5rem; flex-wrap:wrap;">
+                                    // 1-Klick CPU <-> GPU Umschalter direkt beim Datei-Upload
+                                    <div style="display:inline-flex; align-items:center; gap:0.25rem; background:#0f172a; border:1px solid #334155; border-radius:0.5rem; padding:0.18rem;">
+                                        <button
+                                            type="button"
+                                            disabled=move || is_switching_compute.get()
+                                            style=move || if compute_mode_sig.get() == "cpu" {
+                                                "padding: 0.25rem 0.6rem; font-size:0.75rem; font-weight:700; border-radius:0.35rem; background:#4f46e5; color:#fff; border:1px solid #818cf8; cursor:pointer;"
+                                            } else {
+                                                "padding: 0.25rem 0.6rem; font-size:0.75rem; font-weight:500; border-radius:0.35rem; background:transparent; color:#94a3b8; border:1px solid transparent; cursor:pointer;"
+                                            }
+                                            title=move || if is_en() { "Switch to CPU baseline profile" } else { "Auf CPU-Profil (Server-Standard) umschalten" }
+                                            on:click=move |_| switch_compute_mode_live("cpu")
+                                        >
+                                            "🖥️ CPU"
+                                        </button>
+                                        <button
+                                            type="button"
+                                            disabled=move || is_switching_compute.get()
+                                            style=move || if compute_mode_sig.get() == "gpu" {
+                                                "padding: 0.25rem 0.6rem; font-size:0.75rem; font-weight:700; border-radius:0.35rem; background:#059669; color:#fff; border:1px solid #34d399; cursor:pointer;"
+                                            } else {
+                                                "padding: 0.25rem 0.6rem; font-size:0.75rem; font-weight:500; border-radius:0.35rem; background:transparent; color:#94a3b8; border:1px solid transparent; cursor:pointer;"
+                                            }
+                                            title=move || if is_en() { "Switch to high-throughput GPU profile for batch ingestion" } else { "Auf GPU-Profil (Batch-Upload / Remote-GPU) umschalten" }
+                                            on:click=move |_| switch_compute_mode_live("gpu")
+                                        >
+                                            "⚡ GPU"
+                                        </button>
+                                        <button
+                                            type="button"
+                                            style="padding: 0.25rem 0.45rem; font-size:0.74rem; border-radius:0.35rem; background:transparent; color:#94a3b8; border:none; cursor:pointer;"
+                                            title=move || if is_en() { "Configure Encoder & CPU/GPU profiles" } else { "Encoder & CPU/GPU-Profile konfigurieren" }
+                                            on:click=move |_| {
+                                                set_show_ingest_modal.set(false);
+                                                set_settings_tab.set("compute".to_string());
+                                                load_compute_config();
+                                                set_show_llm_modal.set(true);
+                                            }
+                                        >
+                                            "⚙️"
+                                        </button>
+                                    </div>
                                     <button
                                         class="btn btn-secondary"
                                         style="padding: 0.35rem 0.75rem; font-size:0.8rem;"
@@ -5649,6 +5917,33 @@ fn App() -> impl IntoView {
 
                                     <button
                                         type="button"
+                                        class=move || if settings_tab.get() == "compute" { "settings-nav-btn active" } else { "settings-nav-btn" }
+                                        on:click=move |_| {
+                                            set_encoder_config_status.set(String::new());
+                                            load_compute_config();
+                                            set_settings_tab.set("compute".to_string());
+                                        }
+                                    >
+                                        <span class="settings-nav-icon">"⚡"</span>
+                                        <div class="settings-nav-text">
+                                            <span class="settings-nav-title">
+                                                {move || if is_en() { "Encoder & CPU/GPU Mode" } else { "Encoder & CPU/GPU-Modus" }}
+                                            </span>
+                                            <span class="settings-nav-sub">
+                                                {move || {
+                                                    let mode_badge = match compute_mode_sig.get().as_str() {
+                                                        "gpu" => "⚡ GPU",
+                                                        "custom" => "🔧 Custom",
+                                                        _ => "🖥️ CPU",
+                                                    };
+                                                    format!("{} · {} ({}d)", mode_badge, embed_model_sig.get(), embed_dim_sig.get())
+                                                }}
+                                            </span>
+                                        </div>
+                                    </button>
+
+                                    <button
+                                        type="button"
                                         class=move || if settings_tab.get() == "runpod" { "settings-nav-btn active" } else { "settings-nav-btn" }
                                         on:click=move |_| {
                                             set_settings_tab.set("runpod".to_string());
@@ -5710,6 +6005,19 @@ fn App() -> impl IntoView {
                                 <div style="padding: 0.7rem; background: rgba(15, 23, 42, 0.75); border: 1px solid #1e293b; border-radius: 0.55rem; font-size: 0.73rem; color: #94a3b8; display: flex; flex-direction: column; gap: 0.3rem;">
                                     <div style="font-weight: 700; color: #cbd5e1;">
                                         {move || if is_en() { "Active Configuration:" } else { "Aktiver Status:" }}
+                                    </div>
+                                    <div>
+                                        "⚙️ Modus: "
+                                        <strong style=move || if compute_mode_sig.get() == "gpu" { "color:#34d399;" } else { "color:#38bdf8;" }>
+                                            {move || match compute_mode_sig.get().as_str() {
+                                                "gpu" => "⚡ GPU-Modus",
+                                                "custom" => "🔧 Custom",
+                                                _ => "🖥️ CPU-Modus",
+                                            }}
+                                        </strong>
+                                    </div>
+                                    <div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                                        "🧬 " <strong style="color:#a5b4fc;">{move || format!("{} ({})", embed_model_sig.get(), embed_provider_sig.get())}</strong>
                                     </div>
                                     <div style="white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
                                         "🤖 " <strong style="color:#a5b4fc;">{move || llm_model_sig.get()}</strong>
@@ -6695,6 +7003,61 @@ fn App() -> impl IntoView {
                                 </div>
                             </div>
 
+                            // 5. Optionale Laufzeit-Parameter (Ollama num_gpu & GraphRAG-Extraktion)
+                            <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap:0.75rem; background: rgba(15, 23, 42, 0.55); border: 1px solid #334155; border-radius: 0.55rem; padding: 0.75rem;">
+                                <div>
+                                    <label style="font-size:0.78rem; color:#94a3b8; display:block; margin-bottom:0.3rem;">
+                                        {move || if is_en() {
+                                            "5. Ollama GPU Layers (num_gpu)"
+                                        } else {
+                                            "5. Ollama GPU-Layer (num_gpu)"
+                                        }}
+                                    </label>
+                                    <div style="display:flex; gap:0.4rem;">
+                                        <button
+                                            type="button"
+                                            style=move || if llm_ollama_num_gpu_sig.get() < 0 {
+                                                "flex:1; padding:0.35rem 0.5rem; font-size:0.75rem; font-weight:700; border-radius:0.4rem; background:#4f46e5; color:#fff; border:1px solid #818cf8; cursor:pointer;"
+                                            } else {
+                                                "flex:1; padding:0.35rem 0.5rem; font-size:0.75rem; border-radius:0.4rem; background:#0f172a; color:#cbd5e1; border:1px solid #334155; cursor:pointer;"
+                                            }
+                                            on:click=move |_| set_llm_ollama_num_gpu_sig.set(-1)
+                                        >
+                                            {move || if is_en() { "⚡ Auto / GPU" } else { "⚡ Auto / GPU" }}
+                                        </button>
+                                        <button
+                                            type="button"
+                                            style=move || if llm_ollama_num_gpu_sig.get() == 0 {
+                                                "flex:1; padding:0.35rem 0.5rem; font-size:0.75rem; font-weight:700; border-radius:0.4rem; background:#4f46e5; color:#fff; border:1px solid #818cf8; cursor:pointer;"
+                                            } else {
+                                                "flex:1; padding:0.35rem 0.5rem; font-size:0.75rem; border-radius:0.4rem; background:#0f172a; color:#cbd5e1; border:1px solid #334155; cursor:pointer;"
+                                            }
+                                            on:click=move |_| set_llm_ollama_num_gpu_sig.set(0)
+                                        >
+                                            {move || if is_en() { "🖥️ CPU Only (0 VRAM)" } else { "🖥️ Nur CPU (0 VRAM)" }}
+                                        </button>
+                                    </div>
+                                </div>
+                                <div style="display:flex; align-items:center; gap:0.5rem;">
+                                    <input
+                                        type="checkbox"
+                                        id="llm-graph-extract-chk"
+                                        prop:checked=move || llm_graph_extract_sig.get()
+                                        on:change=move |ev| {
+                                            let checked = ev.target().unwrap().unchecked_into::<HtmlInputElement>().checked();
+                                            set_llm_graph_extract_sig.set(checked);
+                                        }
+                                    />
+                                    <label for="llm-graph-extract-chk" style="margin:0; font-size:0.78rem; color:#cbd5e1; cursor:pointer;">
+                                        {move || if is_en() {
+                                            "Auto-extract Knowledge Graph via LLM during upload"
+                                        } else {
+                                            "Wissensgraph beim Datei-Upload per LLM extrahieren"
+                                        }}
+                                    </label>
+                                </div>
+                            </div>
+
                             <div style="display:flex; justify-content:flex-end; gap:0.65rem; margin-top:0.3rem;">
                                 <button
                                     class="btn btn-secondary"
@@ -6709,6 +7072,8 @@ fn App() -> impl IntoView {
                                         let url = llm_base_url_sig.get();
                                         let key = llm_api_key_sig.get();
                                         let model = llm_model_sig.get();
+                                        let num_gpu = llm_ollama_num_gpu_sig.get();
+                                        let graph_ext = llm_graph_extract_sig.get();
                                         let save_msg = if is_en() {
                                             "💾 Saving & activating LLM configuration...".to_string()
                                         } else {
@@ -6720,7 +7085,9 @@ fn App() -> impl IntoView {
                                                 "llm_provider": prov,
                                                 "llm_base_url": url,
                                                 "llm_api_key": if key.trim().is_empty() { None } else { Some(key) },
-                                                "llm_model": model
+                                                "llm_model": model,
+                                                "ollama_num_gpu": num_gpu,
+                                                "enable_graph_extraction": graph_ext
                                             });
                                             match Request::post("/v1/llm/config")
                                                 .header("Content-Type", "application/json")
@@ -6747,6 +7114,7 @@ fn App() -> impl IntoView {
                                                         set_available_models.set(mods);
                                                         set_backend_info.set(format!("LLM: {} ({})", saved_mod, saved_prov));
                                                         save_llm_pref_to_storage(&saved_prov, &saved_url, &saved_mod);
+                                                        load_compute_config();
                                                         let activated_msg = if is_en() {
                                                             format!("✅ Activated: {} ({})!", saved_mod, saved_prov)
                                                         } else {
@@ -6777,6 +7145,629 @@ fn App() -> impl IntoView {
                                 <div class="status-banner">{llm_config_status.get()}</div>
                             })}
                             </div>
+                        })}
+
+                        // =========================================================================
+                        // TAB 2B: Generischer Encoder (Embedding + Reranker) & CPU/GPU-Modus
+                        // =========================================================================
+                        {move || (settings_tab.get() == "compute").then(|| {
+                            let build_encoder_payload = move |save_to_prof: Option<&str>| -> serde_json::Value {
+                                let emb_key = embed_api_key_sig.get();
+                                let rer_key = rerank_api_key_sig.get();
+                                serde_json::json!({
+                                    "embed_provider": embed_provider_sig.get(),
+                                    "embed_base_url": embed_base_url_sig.get(),
+                                    "embed_api_key": if emb_key.trim().is_empty() { None } else { Some(emb_key) },
+                                    "embed_model": embed_model_sig.get(),
+                                    "embed_dim": embed_dim_sig.get(),
+                                    "embed_batch_size": embed_batch_size_sig.get(),
+                                    "rerank_provider": rerank_provider_sig.get(),
+                                    "rerank_url": rerank_url_sig.get(),
+                                    "rerank_fast_url": rerank_fast_url_sig.get(),
+                                    "rerank_api_key": if rer_key.trim().is_empty() { None } else { Some(rer_key) },
+                                    "reranker_model": reranker_model_sig.get(),
+                                    "reranker_fast_model": reranker_fast_model_sig.get(),
+                                    "save_to_profile": save_to_prof,
+                                })
+                            };
+
+                            let save_encoder_action = move |target_prof: Option<&'static str>| {
+                                let payload = build_encoder_payload(target_prof);
+                                set_encoder_config_status.set(if is_en() {
+                                    "💾 Saving & activating Encoder configuration...".to_string()
+                                } else {
+                                    "💾 Speichere & aktiviere Encoder-Konfiguration...".to_string()
+                                });
+                                spawn_local(async move {
+                                    match Request::post("/v1/encoder/config")
+                                        .header("Content-Type", "application/json")
+                                        .body(payload.to_string())
+                                        .unwrap()
+                                        .send()
+                                        .await
+                                    {
+                                        Ok(resp) if resp.ok() => {
+                                            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                                                apply_encoder_json(&json);
+                                                set_embed_api_key_sig.set(String::new());
+                                                set_rerank_api_key_sig.set(String::new());
+                                                load_compute_config();
+                                                let warn_txt = json["dimension_warning"]
+                                                    .as_str()
+                                                    .map(|w| format!(" ⚠️ {}", w))
+                                                    .unwrap_or_default();
+                                                let prof_note = match target_prof {
+                                                    Some("cpu") => " (CPU-Profil aktualisiert)",
+                                                    Some("gpu") => " (GPU-Profil aktualisiert)",
+                                                    _ => "",
+                                                };
+                                                set_encoder_config_status.set(format!(
+                                                    "✅ Encoder aktiv: {} ({}, Batch {}){}{}",
+                                                    embed_model_sig.get_untracked(),
+                                                    embed_provider_sig.get_untracked(),
+                                                    embed_batch_size_sig.get_untracked(),
+                                                    prof_note,
+                                                    warn_txt
+                                                ));
+                                            }
+                                        }
+                                        _ => {
+                                            set_encoder_config_status.set(if is_en() {
+                                                "❌ Error saving Encoder configuration.".to_string()
+                                            } else {
+                                                "❌ Fehler beim Speichern der Encoder-Konfiguration.".to_string()
+                                            });
+                                        }
+                                    }
+                                });
+                            };
+
+                            let snapshot_full_profile = move |target_prof: &'static str| {
+                                let cpu_sw = cpu_switch_llm_sig.get();
+                                let gpu_sw = gpu_switch_llm_sig.get();
+                                spawn_local(async move {
+                                    let payload = serde_json::json!({
+                                        "capture_current_as": target_prof,
+                                        "cpu_profile": { "switch_llm": cpu_sw },
+                                        "gpu_profile": { "switch_llm": gpu_sw },
+                                        "apply_if_active": false
+                                    });
+                                    if let Ok(resp) = Request::post("/v1/compute/profiles")
+                                        .header("Content-Type", "application/json")
+                                        .body(payload.to_string())
+                                        .unwrap()
+                                        .send()
+                                        .await
+                                    {
+                                        if let Ok(json) = resp.json::<serde_json::Value>().await {
+                                            apply_compute_json(&json);
+                                            set_encoder_config_status.set(if is_en() {
+                                                format!("✅ Saved current live Encoder + LLM into '{}' profile!", target_prof.to_uppercase())
+                                            } else {
+                                                format!("✅ Aktuelle Live-Konfiguration (Encoder + LLM) als '{}-Profil' gespeichert!", target_prof.to_uppercase())
+                                            });
+                                        }
+                                    }
+                                });
+                            };
+
+                            view! {
+                                <div style="display:flex; flex-direction:column; gap:1rem;">
+                                    // --- 1. Live CPU <-> GPU Umschalter & Gespeicherte Profile ---
+                                    <div style="background: rgba(15, 23, 42, 0.65); border: 1px solid #475569; border-radius: 0.65rem; padding: 1rem; display: flex; flex-direction: column; gap: 0.85rem;">
+                                        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+                                            <div>
+                                                <div style="font-size: 0.85rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #818cf8;">
+                                                    {move || if is_en() {
+                                                        "⚡ Live CPU / GPU Mode Switcher (Server Baseline ↔ Remote Batch GPU)"
+                                                    } else {
+                                                        "⚡ Live CPU / GPU Umschaltung (Server-Normalbetrieb ↔ Remote-GPU Batch)"
+                                                    }}
+                                                </div>
+                                                <div style="font-size: 0.74rem; color: #94a3b8; margin-top: 0.2rem;">
+                                                    {move || if is_en() {
+                                                        "Run RRAG permanently on CPU and switch Encoder + LLM live to an external GPU server for large file batches without restarting."
+                                                    } else {
+                                                        "Betreibe RRAG dauerhaft sparsam im CPU-Modus und schalte Encoder + LLM bei großen Datei-Uploads im laufenden Betrieb auf eine externe GPU um."
+                                                    }}
+                                                </div>
+                                            </div>
+                                            <div style="display:flex; gap:0.45rem;">
+                                                <button
+                                                    type="button"
+                                                    disabled=move || is_switching_compute.get()
+                                                    style=move || if compute_mode_sig.get() == "cpu" {
+                                                        "padding:0.45rem 0.9rem; font-size:0.8rem; font-weight:700; border-radius:0.45rem; background:#4f46e5; color:#fff; border:1.5px solid #818cf8; box-shadow:0 0 10px rgba(79,70,229,0.45); cursor:pointer;"
+                                                    } else {
+                                                        "padding:0.45rem 0.9rem; font-size:0.8rem; font-weight:500; border-radius:0.45rem; background:#0f172a; color:#cbd5e1; border:1px solid #334155; cursor:pointer;"
+                                                    }
+                                                    on:click=move |_| switch_compute_mode_live("cpu")
+                                                >
+                                                    {move || if is_en() { "🖥️ Activate CPU Mode" } else { "🖥️ CPU-Modus aktivieren" }}
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    disabled=move || is_switching_compute.get()
+                                                    style=move || if compute_mode_sig.get() == "gpu" {
+                                                        "padding:0.45rem 0.9rem; font-size:0.8rem; font-weight:700; border-radius:0.45rem; background:#059669; color:#fff; border:1.5px solid #34d399; box-shadow:0 0 10px rgba(16,185,129,0.45); cursor:pointer;"
+                                                    } else {
+                                                        "padding:0.45rem 0.9rem; font-size:0.8rem; font-weight:500; border-radius:0.45rem; background:#0f172a; color:#cbd5e1; border:1px solid #334155; cursor:pointer;"
+                                                    }
+                                                    on:click=move |_| switch_compute_mode_live("gpu")
+                                                >
+                                                    {move || if is_en() { "⚡ Activate GPU Mode" } else { "⚡ GPU-Modus aktivieren" }}
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap:0.65rem;">
+                                            // CPU-Profil Karte
+                                            <div style="background:#0f172a; border:1px solid #334155; border-radius:0.5rem; padding:0.7rem; display:flex; flex-direction:column; gap:0.4rem;">
+                                                <div style="display:flex; justify-content:space-between; align-items:center;">
+                                                    <strong style="font-size:0.78rem; color:#e2e8f0;">"🖥️ CPU-Profil (Standard)"</strong>
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-secondary"
+                                                        style="padding:0.2rem 0.5rem; font-size:0.7rem;"
+                                                        on:click=move |_| snapshot_full_profile("cpu")
+                                                    >
+                                                        {move || if is_en() { "📌 Save Live as CPU" } else { "📌 Live-Stand merken" }}
+                                                    </button>
+                                                </div>
+                                                <div style="font-size:0.72rem; color:#94a3b8; font-family:monospace; word-break:break-all;">
+                                                    {move || cpu_profile_summary.get()}
+                                                </div>
+                                                <label style="font-size:0.72rem; color:#cbd5e1; display:flex; align-items:center; gap:0.35rem; cursor:pointer; margin:0;">
+                                                    <input
+                                                        type="checkbox"
+                                                        prop:checked=move || cpu_switch_llm_sig.get()
+                                                        on:change=move |ev| {
+                                                            let c = ev.target().unwrap().unchecked_into::<HtmlInputElement>().checked();
+                                                            set_cpu_switch_llm_sig.set(c);
+                                                        }
+                                                    />
+                                                    <span>{move || if is_en() { "Also switch LLM on CPU mode" } else { "Beim Wechsel auch LLM umschalten" }}</span>
+                                                </label>
+                                            </div>
+
+                                            // GPU-Profil Karte
+                                            <div style="background:#0f172a; border:1px solid #334155; border-radius:0.5rem; padding:0.7rem; display:flex; flex-direction:column; gap:0.4rem;">
+                                                <div style="display:flex; justify-content:space-between; align-items:center;">
+                                                    <strong style="font-size:0.78rem; color:#6ee7b7;">"⚡ GPU-Profil (Batch / Remote)"</strong>
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-secondary"
+                                                        style="padding:0.2rem 0.5rem; font-size:0.7rem;"
+                                                        on:click=move |_| snapshot_full_profile("gpu")
+                                                    >
+                                                        {move || if is_en() { "📌 Save Live as GPU" } else { "📌 Live-Stand merken" }}
+                                                    </button>
+                                                </div>
+                                                <div style="font-size:0.72rem; color:#94a3b8; font-family:monospace; word-break:break-all;">
+                                                    {move || gpu_profile_summary.get()}
+                                                </div>
+                                                <label style="font-size:0.72rem; color:#cbd5e1; display:flex; align-items:center; gap:0.35rem; cursor:pointer; margin:0;">
+                                                    <input
+                                                        type="checkbox"
+                                                        prop:checked=move || gpu_switch_llm_sig.get()
+                                                        on:change=move |ev| {
+                                                            let c = ev.target().unwrap().unchecked_into::<HtmlInputElement>().checked();
+                                                            set_gpu_switch_llm_sig.set(c);
+                                                        }
+                                                    />
+                                                    <span>{move || if is_en() { "Also switch LLM on GPU mode" } else { "Beim Wechsel auch LLM umschalten" }}</span>
+                                                </label>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    // --- 2. Generischer Embedding-Encoder ---
+                                    <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid #334155; border-radius: 0.65rem; padding: 1rem; display: flex; flex-direction: column; gap: 0.85rem;">
+                                        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.5rem;">
+                                            <div style="font-size: 0.82rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #818cf8;">
+                                                {move || if is_en() {
+                                                    "🧬 1. Dense Embedding Encoder (TEI / OpenAI / vLLM / Infinity / Ollama)"
+                                                } else {
+                                                    "🧬 1. Embedding-Encoder (TEI / OpenAI / vLLM / Infinity / Ollama)"
+                                                }}
+                                            </div>
+                                            <div style="display:flex; flex-wrap:wrap; gap:0.35rem;">
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-secondary"
+                                                    style="padding:0.25rem 0.55rem; font-size:0.73rem;"
+                                                    on:click=move |_| {
+                                                        set_embed_provider_sig.set("tei".to_string());
+                                                        set_embed_base_url_sig.set("http://tei-embed:80".to_string());
+                                                        set_embed_model_sig.set("BAAI/bge-m3".to_string());
+                                                        set_embed_dim_sig.set(1024);
+                                                        set_embed_batch_size_sig.set(16);
+                                                    }
+                                                >
+                                                    "🖥️ Docker TEI (CPU)"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-secondary"
+                                                    style="padding:0.25rem 0.55rem; font-size:0.73rem;"
+                                                    on:click=move |_| {
+                                                        set_embed_provider_sig.set("tei".to_string());
+                                                        set_embed_base_url_sig.set("http://127.0.0.1:18081".to_string());
+                                                        set_embed_model_sig.set("BAAI/bge-m3".to_string());
+                                                        set_embed_dim_sig.set(1024);
+                                                        set_embed_batch_size_sig.set(64);
+                                                    }
+                                                >
+                                                    "⚡ Remote GPU TEI"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-secondary"
+                                                    style="padding:0.25rem 0.55rem; font-size:0.73rem;"
+                                                    on:click=move |_| {
+                                                        set_embed_provider_sig.set("openai_compatible".to_string());
+                                                        set_embed_base_url_sig.set("http://localhost:8000/v1".to_string());
+                                                        set_embed_model_sig.set("BAAI/bge-m3".to_string());
+                                                        set_embed_dim_sig.set(1024);
+                                                        set_embed_batch_size_sig.set(64);
+                                                    }
+                                                >
+                                                    "🌐 OpenAI / vLLM / Infinity"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-secondary"
+                                                    style="padding:0.25rem 0.55rem; font-size:0.73rem;"
+                                                    on:click=move |_| {
+                                                        set_embed_provider_sig.set("ollama".to_string());
+                                                        set_embed_base_url_sig.set("http://host.docker.internal:11434".to_string());
+                                                        set_embed_model_sig.set("bge-m3".to_string());
+                                                        set_embed_dim_sig.set(1024);
+                                                        set_embed_batch_size_sig.set(32);
+                                                    }
+                                                >
+                                                    "🦙 Ollama (/api/embed)"
+                                                </button>
+                                            </div>
+                                        </div>
+
+                                        <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap:0.75rem;">
+                                            <div>
+                                                <label style="font-size:0.78rem; color:#94a3b8; display:block; margin-bottom:0.28rem;">
+                                                    {move || if is_en() { "Embedding API Protocol" } else { "Embedding API-Protokoll" }}
+                                                </label>
+                                                <select
+                                                    prop:value=move || embed_provider_sig.get()
+                                                    on:change=move |ev| set_embed_provider_sig.set(event_target_value(&ev))
+                                                >
+                                                    <option value="tei">"tei (Hugging Face TEI /embed)"</option>
+                                                    <option value="openai_compatible">"openai_compatible (/v1/embeddings: vLLM, Infinity, OpenAI, Jina)"</option>
+                                                    <option value="ollama">"ollama (Native Ollama /api/embed)"</option>
+                                                    <option value="auto">"auto (Automatisch anhand URL erkennen)"</option>
+                                                </select>
+                                            </div>
+
+                                            <div>
+                                                <label style="font-size:0.78rem; color:#94a3b8; display:block; margin-bottom:0.28rem;">
+                                                    {move || if is_en() { "Embedding Server Base URL" } else { "Embedding Server Base-URL" }}
+                                                </label>
+                                                <input
+                                                    type="text"
+                                                    placeholder="http://tei-embed:80 | http://gpu-host:8081 | https://api.openai.com/v1"
+                                                    prop:value=move || embed_base_url_sig.get()
+                                                    on:input=move |ev| set_embed_base_url_sig.set(event_target_value(&ev))
+                                                />
+                                            </div>
+                                        </div>
+
+                                        <div style="display:grid; grid-template-columns: 2fr 1fr 1fr; gap:0.75rem;">
+                                            <div>
+                                                <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.28rem;">
+                                                    <label style="font-size:0.78rem; color:#94a3b8;">
+                                                        {move || if is_en() { "Embedding Model ID" } else { "Embedding Modell-Name" }}
+                                                    </label>
+                                                    <button
+                                                        type="button"
+                                                        class="btn btn-secondary"
+                                                        style="padding:0.18rem 0.5rem; font-size:0.72rem; color:#38bdf8;"
+                                                        disabled=move || is_discovering_embed_models.get()
+                                                        on:click=move |_| {
+                                                            set_is_discovering_embed_models.set(true);
+                                                            let prov = embed_provider_sig.get();
+                                                            let url = embed_base_url_sig.get();
+                                                            let key = embed_api_key_sig.get();
+                                                            let cur = embed_model_sig.get();
+                                                            spawn_local(async move {
+                                                                let payload = serde_json::json!({
+                                                                    "embed_provider": prov,
+                                                                    "embed_base_url": url,
+                                                                    "embed_api_key": if key.trim().is_empty() { None } else { Some(key) },
+                                                                    "embed_model": cur
+                                                                });
+                                                                if let Ok(resp) = Request::post("/v1/encoder/models")
+                                                                    .header("Content-Type", "application/json")
+                                                                    .body(payload.to_string())
+                                                                    .unwrap()
+                                                                    .send()
+                                                                    .await
+                                                                {
+                                                                    if let Ok(json) = resp.json::<serde_json::Value>().await {
+                                                                        let mods: Vec<String> = serde_json::from_value(json["available_models"].clone()).unwrap_or_default();
+                                                                        let dev = json["device_info"].as_str().unwrap_or("");
+                                                                        if !mods.is_empty() {
+                                                                            set_embed_model_sig.set(mods[0].clone());
+                                                                            set_embed_available_models.set(mods.clone());
+                                                                            set_encoder_config_status.set(format!("✅ {} Modell(e) erkannt {}!", mods.len(), if dev.is_empty() { String::new() } else { format!("({})", dev) }));
+                                                                        }
+                                                                    }
+                                                                }
+                                                                set_is_discovering_embed_models.set(false);
+                                                            });
+                                                        }
+                                                    >
+                                                        {move || if is_discovering_embed_models.get() { "⏳..." } else { "🔄 Abrufen" }}
+                                                    </button>
+                                                </div>
+                                                <input
+                                                    type="text"
+                                                    placeholder="BAAI/bge-m3 | bge-m3 | text-embedding-3-small"
+                                                    prop:value=move || embed_model_sig.get()
+                                                    on:input=move |ev| set_embed_model_sig.set(event_target_value(&ev))
+                                                />
+                                            </div>
+
+                                            <div>
+                                                <label style="font-size:0.78rem; color:#94a3b8; display:block; margin-bottom:0.28rem;">
+                                                    {move || if is_en() { "Vector Dim (HNSW)" } else { "Vektor-Dim (HNSW)" }}
+                                                </label>
+                                                <input
+                                                    type="number"
+                                                    min="64"
+                                                    max="8192"
+                                                    prop:value=move || embed_dim_sig.get().to_string()
+                                                    on:input=move |ev| {
+                                                        if let Ok(d) = event_target_value(&ev).parse::<usize>() {
+                                                            set_embed_dim_sig.set(d.max(1));
+                                                        }
+                                                    }
+                                                />
+                                            </div>
+
+                                            <div>
+                                                <label style="font-size:0.78rem; color:#94a3b8; display:block; margin-bottom:0.28rem;">
+                                                    {move || if is_en() { "Batch Size (CPU 16 / GPU 64+)" } else { "Batch-Größe (CPU 16 / GPU 64+)" }}
+                                                </label>
+                                                <input
+                                                    type="number"
+                                                    min="1"
+                                                    max="512"
+                                                    prop:value=move || embed_batch_size_sig.get().to_string()
+                                                    on:input=move |ev| {
+                                                        if let Ok(b) = event_target_value(&ev).parse::<usize>() {
+                                                            set_embed_batch_size_sig.set(b.clamp(1, 512));
+                                                        }
+                                                    }
+                                                />
+                                            </div>
+                                        </div>
+
+                                        // Optionaler Embedding API-Key
+                                        <div>
+                                            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.25rem;">
+                                                <label style="font-size:0.78rem; color:#94a3b8;">
+                                                    "Embedding API-Key / Bearer-Token (optional)"
+                                                </label>
+                                                {move || embed_has_saved_key.get().then(|| view! {
+                                                    <span style="font-size:0.7rem; color:#34d399;">"🔒 API-Key verschlüsselt gespeichert"</span>
+                                                })}
+                                            </div>
+                                            <div style="display:flex; gap:0.45rem;">
+                                                <input
+                                                    type=move || if show_embed_api_key.get() { "text" } else { "password" }
+                                                    autocomplete="new-password"
+                                                    placeholder=move || if embed_has_saved_key.get() {
+                                                        "•••••••••••••••• (Leer lassen zum Behalten)"
+                                                    } else {
+                                                        "Optional bei lokalem TEI/Ollama · Bearer-Token für Remote-GPU / Cloud"
+                                                    }
+                                                    prop:value=move || embed_api_key_sig.get()
+                                                    on:input=move |ev| set_embed_api_key_sig.set(event_target_value(&ev))
+                                                />
+                                                <button
+                                                    type="button"
+                                                    class="btn btn-secondary"
+                                                    style="padding:0.5rem 0.75rem; font-size:0.78rem;"
+                                                    on:click=move |_| set_show_embed_api_key.update(|v| *v = !*v)
+                                                >
+                                                    {move || if show_embed_api_key.get() { "🙈" } else { "👁️" }}
+                                                </button>
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    // --- 3. Generischer Cross-Encoder Reranker ---
+                                    <div style="background: rgba(15, 23, 42, 0.55); border: 1px solid #334155; border-radius: 0.65rem; padding: 1rem; display: flex; flex-direction: column; gap: 0.75rem;">
+                                        <div style="font-size: 0.82rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #818cf8;">
+                                            {move || if is_en() {
+                                                "🎯 2. Cross-Encoder Rerankers (Fast & High Precision)"
+                                            } else {
+                                                "🎯 2. Cross-Encoder Reranker (Fast & High Precision)"
+                                            }}
+                                        </div>
+
+                                        <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap:0.75rem;">
+                                            <div>
+                                                <label style="font-size:0.78rem; color:#94a3b8; display:block; margin-bottom:0.28rem;">
+                                                    {move || if is_en() { "Reranker Protocol" } else { "Reranker-Protokoll" }}
+                                                </label>
+                                                <select
+                                                    prop:value=move || rerank_provider_sig.get()
+                                                    on:change=move |ev| set_rerank_provider_sig.set(event_target_value(&ev))
+                                                >
+                                                    <option value="tei">"tei (Hugging Face TEI /rerank)"</option>
+                                                    <option value="openai_compatible">"openai_compatible (/v1/rerank: vLLM, Infinity, Jina, Cohere)"</option>
+                                                    <option value="auto">"auto (Automatisch erkennen)"</option>
+                                                    <option value="none">"none (Global aus -> Nur SurrealDB RRF)"</option>
+                                                </select>
+                                            </div>
+                                            <div>
+                                                <label style="font-size:0.78rem; color:#94a3b8; display:block; margin-bottom:0.28rem;">
+                                                    "Reranker API-Key (optional)"
+                                                </label>
+                                                <input
+                                                    type="password"
+                                                    autocomplete="new-password"
+                                                    placeholder=move || if rerank_has_saved_key.get() { "•••••••• (Gespeichert)" } else { "Optionaler Bearer-Token" }
+                                                    prop:value=move || rerank_api_key_sig.get()
+                                                    on:input=move |ev| set_rerank_api_key_sig.set(event_target_value(&ev))
+                                                />
+                                            </div>
+                                        </div>
+
+                                        <div style="display:grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap:0.75rem;">
+                                            <div>
+                                                <label style="font-size:0.76rem; color:#94a3b8; display:block; margin-bottom:0.25rem;">
+                                                    "⚡ Fast Reranker URL"
+                                                </label>
+                                                <input
+                                                    type="text"
+                                                    prop:value=move || rerank_fast_url_sig.get()
+                                                    on:input=move |ev| set_rerank_fast_url_sig.set(event_target_value(&ev))
+                                                />
+                                            </div>
+                                            <div>
+                                                <label style="font-size:0.76rem; color:#94a3b8; display:block; margin-bottom:0.25rem;">
+                                                    "⚡ Fast Reranker Modell"
+                                                </label>
+                                                <input
+                                                    type="text"
+                                                    prop:value=move || reranker_fast_model_sig.get()
+                                                    on:input=move |ev| set_reranker_fast_model_sig.set(event_target_value(&ev))
+                                                />
+                                            </div>
+                                            <div>
+                                                <label style="font-size:0.76rem; color:#94a3b8; display:block; margin-bottom:0.25rem;">
+                                                    "🎯 High Reranker URL"
+                                                </label>
+                                                <input
+                                                    type="text"
+                                                    prop:value=move || rerank_url_sig.get()
+                                                    on:input=move |ev| set_rerank_url_sig.set(event_target_value(&ev))
+                                                />
+                                            </div>
+                                            <div>
+                                                <label style="font-size:0.76rem; color:#94a3b8; display:block; margin-bottom:0.25rem;">
+                                                    "🎯 High Reranker Modell"
+                                                </label>
+                                                <input
+                                                    type="text"
+                                                    prop:value=move || reranker_model_sig.get()
+                                                    on:input=move |ev| set_reranker_model_sig.set(event_target_value(&ev))
+                                                />
+                                            </div>
+                                        </div>
+                                    </div>
+
+                                    // --- Aktions-Buttons: Live-Probe & Speichern ---
+                                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:0.55rem;">
+                                        <button
+                                            type="button"
+                                            class="btn btn-secondary"
+                                            style="border-color:#0284c7; color:#38bdf8;"
+                                            disabled=move || is_probing_encoder.get()
+                                            on:click=move |_| {
+                                                set_is_probing_encoder.set(true);
+                                                set_encoder_config_status.set(if is_en() {
+                                                    "🧪 Testing live Embedding & Reranker endpoint...".to_string()
+                                                } else {
+                                                    "🧪 Teste Embedding- & Reranker-Endpunkt live...".to_string()
+                                                });
+                                                let mut payload = build_encoder_payload(None);
+                                                payload["test_reranker"] = serde_json::json!(true);
+                                                spawn_local(async move {
+                                                    match Request::post("/v1/encoder/probe")
+                                                        .header("Content-Type", "application/json")
+                                                        .body(payload.to_string())
+                                                        .unwrap()
+                                                        .send()
+                                                        .await
+                                                    {
+                                                        Ok(resp) => {
+                                                            if let Ok(json) = resp.json::<serde_json::Value>().await {
+                                                                if json["ok"].as_bool() == Some(true) {
+                                                                    let lat = json["embed_latency_ms"].as_u64().unwrap_or(0);
+                                                                    let det_dim = json["detected_dim"].as_u64().unwrap_or(0) as usize;
+                                                                    if det_dim > 0 {
+                                                                        set_embed_dim_sig.set(det_dim);
+                                                                    }
+                                                                    let dev = json["device_info"].as_str().unwrap_or("Online");
+                                                                    let rer_txt = match (json["rerank_tested"].as_bool(), json["rerank_ok"].as_bool(), json["rerank_latency_ms"].as_u64()) {
+                                                                        (Some(true), Some(true), Some(ms)) => format!(" · Reranker OK ({}ms)", ms),
+                                                                        (Some(true), Some(false), _) => " · ⚠️ Reranker nicht erreichbar (Fallback auf RRF)".to_string(),
+                                                                        _ => String::new(),
+                                                                    };
+                                                                    let db_warn = json["db_dimension_warning"]
+                                                                        .as_str()
+                                                                        .map(|w| format!(" ⚠️ {}", w))
+                                                                        .unwrap_or_default();
+                                                                    set_encoder_config_status.set(format!(
+                                                                        "✅ Probe erfolgreich: {} ({}d Vektor in {}ms){}{}",
+                                                                        dev, det_dim, lat, rer_txt, db_warn
+                                                                    ));
+                                                                } else {
+                                                                    let err = json["error"].as_str().unwrap_or("Verbindungsfehler");
+                                                                    set_encoder_config_status.set(format!("❌ Probe fehlgeschlagen: {}", err));
+                                                                }
+                                                            }
+                                                        }
+                                                        Err(_) => {
+                                                            set_encoder_config_status.set("❌ Netzwerkfehler beim Encoder-Test.".to_string());
+                                                        }
+                                                    }
+                                                    set_is_probing_encoder.set(false);
+                                                });
+                                            }
+                                        >
+                                            {move || if is_probing_encoder.get() {
+                                                "⏳ Teste..."
+                                            } else if is_en() {
+                                                "🧪 Test Endpoint & Detect Dimension"
+                                            } else {
+                                                "🧪 Verbindung & Vektor-Dimension testen"
+                                            }}
+                                        </button>
+
+                                        <div style="display:flex; flex-wrap:wrap; gap:0.45rem;">
+                                            <button
+                                                type="button"
+                                                class="btn btn-secondary"
+                                                on:click=move |_| save_encoder_action(Some("cpu"))
+                                            >
+                                                {move || if is_en() { "💾 Save as CPU & Activate" } else { "💾 Als CPU-Profil & Aktivieren" }}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="btn btn-secondary"
+                                                style="border-color:#10b981; color:#6ee7b7;"
+                                                on:click=move |_| save_encoder_action(Some("gpu"))
+                                            >
+                                                {move || if is_en() { "⚡ Save as GPU & Activate" } else { "⚡ Als GPU-Profil & Aktivieren" }}
+                                            </button>
+                                            <button
+                                                type="button"
+                                                class="btn"
+                                                on:click=move |_| save_encoder_action(None)
+                                            >
+                                                {move || if is_en() { "💾 Activate Now" } else { "💾 Jetzt aktivieren" }}
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    {move || (!encoder_config_status.get().is_empty()).then(|| view! {
+                                        <div class="status-banner">{encoder_config_status.get()}</div>
+                                    })}
+                                </div>
+                            }
                         })}
 
                         // =========================================================================
@@ -8007,6 +8998,9 @@ fn App() -> impl IntoView {
                                                 <div>"• File Upload (PDF/XML/MD): POST " {origin.clone()} "/v1/ingest/file"</div>
                                                 <div>"• Hybrid + Graph Retrieval: POST " {origin.clone()} "/v1/retrieve"</div>
                                                 <div>"• OpenAI Chat Completion  : POST " {origin.clone()} "/v1/chat/completions"</div>
+                                                <div>"• LLM Runtime Config API  : GET/POST " {origin.clone()} "/v1/llm/config"</div>
+                                                <div>"• Encoder Runtime API     : GET/POST " {origin.clone()} "/v1/encoder/{config,probe}"</div>
+                                                <div>"• CPU/GPU Compute Mode API: GET/POST " {origin.clone()} "/v1/compute/{mode,profiles}"</div>
                                                 <div>"• RunPod Cloud GPU API    : GET/POST " {origin.clone()} "/v1/runpod/{status,start,stop}"</div>
                                                 <div>"• MCP Server (Tool-Call)  : POST " {origin} "/mcp"</div>
                                             }
