@@ -29,3 +29,16 @@ Gesetze/
 .DS_Store
 Thumbs.db
 
+# Archify local verification receipts & review staging (keep .html & candidate.* in Git)
+.archify/**/review-*/
+.archify/**/visual-check/
+.archify/**/*.browser-check.json
+.archify/**/*.delivery.json
+.archify/**/*.delivery-pending.json
+.archify/**/*.delivery-lock.json
+.archify/**/*.finalize.json
+.archify/**/*.finalize-summary.json
+.archify/**/.archify-delivery-lock.json
+.archify/**/.archify-remove-*/
+
+
