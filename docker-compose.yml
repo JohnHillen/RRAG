@@ -37,6 +37,7 @@ services:
   # ============================================================================
   tei-embed-cpu:
     image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.6
+    platform: linux/amd64
     container_name: rag-tei-embed
     profiles: ["cpu"]
     restart: unless-stopped
@@ -96,6 +97,7 @@ services:
   # ============================================================================
   tei-rerank-cpu:
     image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.6
+    platform: linux/amd64
     container_name: rag-tei-rerank
     profiles: ["cpu"]
     restart: unless-stopped
@@ -155,6 +157,7 @@ services:
   # ============================================================================
   tei-rerank-fast-cpu:
     image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.6
+    platform: linux/amd64
     container_name: rag-tei-rerank-fast
     profiles: ["cpu"]
     restart: unless-stopped

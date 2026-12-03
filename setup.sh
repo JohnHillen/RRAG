@@ -117,11 +117,11 @@ EOF
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --mode)
-            MODE="$2"
+            MODE=$(echo "$2" | tr '[:upper:]' '[:lower:]')
             shift 2
             ;;
         --preset)
-            PRESET="$2"
+            PRESET=$(echo "$2" | tr '[:upper:]' '[:lower:]')
             shift 2
             ;;
         --llm-model)
@@ -129,7 +129,7 @@ while [[ $# -gt 0 ]]; do
             shift 2
             ;;
         --llm-provider)
-            LLM_PROVIDER_ARG="$2"
+            LLM_PROVIDER_ARG=$(echo "$2" | tr '[:upper:]' '[:lower:]')
             shift 2
             ;;
         --llm-url)
@@ -841,33 +841,37 @@ else
     exit 1
 fi
 
-# 6. Wait for TEI Embedding & Reranker readiness
-echo -e "\n${BLUE}Waiting for TEI Embedding server (${EMBEDDING_MODEL}) at http://localhost:${TEI_EMBED_PORT}/health ...${NC}"
-for i in {1..60}; do
-    if curl -sf "http://localhost:${TEI_EMBED_PORT}/health" > /dev/null 2>&1; then
-        echo -e "${GREEN}[OK] TEI Embedding server is ready and warmed up.${NC}"
-        break
-    fi
-    sleep 2
-done
+# 6. Wait for TEI Embedding & Reranker readiness (first CPU/Docker start downloads ~4.6 GB ONNX weights)
+wait_for_tei_service() {
+    local label="$1"
+    local url="$2"
+    local container_name="$3"
+    local metal_log="$4"
+    echo -e "${BLUE}Waiting for ${label} at ${url} ...${NC}"
+    for i in {1..180}; do
+        if curl -sf "${url}" > /dev/null 2>&1; then
+            echo -e "${GREEN}[OK] ${label} is ready and warmed up.${NC}"
+            return 0
+        fi
+        if (( i % 10 == 0 )); then
+            if [[ "$MODE" == "metal" && -f "$metal_log" ]]; then
+                local last_line
+                last_line=$(tail -n 1 "$metal_log" 2>/dev/null || true)
+                [[ -n "$last_line" ]] && echo -e "  ${YELLOW}[${i}/180]${NC} ${last_line}"
+            elif docker ps -a --format '{{.Names}}' 2>/dev/null | grep -qx "$container_name"; then
+                local last_line
+                last_line=$(docker logs --tail 1 "$container_name" 2>&1 | tr -d '\r' || true)
+                [[ -n "$last_line" ]] && echo -e "  ${YELLOW}[${i}/180]${NC} ${last_line}"
+            fi
+        fi
+        sleep 2
+    done
+    echo -e "${RED}[WARNING] ${label} did not respond within 360s. Check logs ('docker logs ${container_name}').${NC}"
+}
 
-echo -e "${BLUE}Waiting for TEI Reranker High (${RERANKER_MODEL}) at http://localhost:${TEI_RERANK_PORT}/health ...${NC}"
-for i in {1..60}; do
-    if curl -sf "http://localhost:${TEI_RERANK_PORT}/health" > /dev/null 2>&1; then
-        echo -e "${GREEN}[OK] TEI Reranker High is ready and warmed up.${NC}"
-        break
-    fi
-    sleep 2
-done
-
-echo -e "${BLUE}Waiting for TEI Reranker Fast (${RERANKER_FAST_MODEL}) at http://localhost:${TEI_RERANK_FAST_PORT}/health ...${NC}"
-for i in {1..60}; do
-    if curl -sf "http://localhost:${TEI_RERANK_FAST_PORT}/health" > /dev/null 2>&1; then
-        echo -e "${GREEN}[OK] TEI Reranker Fast is ready and warmed up.${NC}"
-        break
-    fi
-    sleep 2
-done
+wait_for_tei_service "TEI Embedding server (${EMBEDDING_MODEL})" "http://localhost:${TEI_EMBED_PORT}/health" "rag-tei-embed" "logs/tei_embed_metal.log"
+wait_for_tei_service "TEI Reranker High (${RERANKER_MODEL})" "http://localhost:${TEI_RERANK_PORT}/health" "rag-tei-rerank" "logs/tei_rerank_metal.log"
+wait_for_tei_service "TEI Reranker Fast (${RERANKER_FAST_MODEL})" "http://localhost:${TEI_RERANK_FAST_PORT}/health" "rag-tei-rerank-fast" "logs/tei_rerank_fast_metal.log"
 
 # 7. Check and warm up local Ollama if configured
 if [[ "$LLM_PROVIDER" == "openai_compatible" ]] && [[ "$LLM_BASE_URL" == *"11434"* ]]; then
