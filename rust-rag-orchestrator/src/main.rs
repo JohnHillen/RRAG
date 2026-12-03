@@ -160,21 +160,41 @@ async fn main() -> Result<()> {
         .route("/v1/chat/completions", post(chat::openai_chat_handler))
         .route("/v1/chat/stream", post(chat::chat_stream_handler))
         .route("/mcp", post(mcp::handle_mcp_request))
-        .merge(showcases::router())
-        .fallback_service(ServeDir::new("./static"))
+        .merge(showcases::router());
+
+    let app = if config.rrag_ui_enabled {
+        app.fallback_service(ServeDir::new("./static"))
+    } else {
+        app.fallback(ui_disabled_handler)
+    };
+
+    let app = app
         .layer(DefaultBodyLimit::max(512 * 1024 * 1024))
         .layer(CorsLayer::permissive())
         .with_state(state);
 
     let addr = SocketAddr::from(([0, 0, 0, 0], config.orchestrator_port));
     info!(
-        "Rust RAG Orchestrator started on http://{} (LLM Provider: {}, Model: {})",
-        addr, config.llm_provider, config.llm_model
+        "Rust RAG Orchestrator started on http://{} (UI Enabled: {}, LLM Provider: {}, Model: {})",
+        addr, config.rrag_ui_enabled, config.llm_provider, config.llm_model
     );
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+/// Fallback handler when `RRAG_UI_ENABLED=false` (headless REST/MCP API mode)
+async fn ui_disabled_handler() -> impl IntoResponse {
+    (
+        axum::http::StatusCode::NOT_FOUND,
+        Json(json!({
+            "error": "Built-in Chat UI is disabled (RRAG_UI_ENABLED=false).",
+            "ui_enabled": false,
+            "service": "rust-rag-orchestrator",
+            "health": "/health"
+        })),
+    )
 }
 
 /// Health check endpoint (`/health`)
@@ -184,6 +204,7 @@ async fn health_handler(State(state): State<AppState>) -> impl IntoResponse {
     Json(json!({
         "status": "ok",
         "service": "rust-rag-orchestrator",
+        "ui_enabled": state.config.rrag_ui_enabled,
         "compute_mode": state.compute.get_active_mode(),
         "surreal_url": state.config.surreal_url,
         "llm_provider": llm_cfg.llm_provider,

@@ -148,7 +148,7 @@ By default, the stack starts with a clean knowledge base. If you want to explore
 
 | Endpoint | Method | Description |
 | :--- | :--- | :--- |
-| `/` | `GET` | **Leptos WASM Chat & Knowledge Studio UI** |
+| `/` | `GET` | **Leptos WASM Chat & Knowledge Studio UI** *(disable via `RRAG_UI_ENABLED=false` or `./setup.sh --no-ui` for headless API / custom UI deployments)* |
 | `/v1/chat/stream` | `POST` | Real-time SSE token & reasoning streaming with Hybrid RAG & GraphRAG sources |
 | `/v1/chat/completions` | `POST` | **OpenAI-compatible Chat API** (usable in Cursor, Open WebUI, LibreChat, custom agents) |
 | `/v1/retrieve` | `POST` | Standalone Multi-Stage Retrieval (HNSW + BM25 + 2-Hop Graph + Reranker + Aggregations) |

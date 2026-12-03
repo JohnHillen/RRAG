@@ -32,6 +32,7 @@ pub struct AppConfig {
     pub llm_model: String,
     pub ollama_num_gpu: Option<i32>,
     pub enable_graph_extraction: bool,
+    pub rrag_ui_enabled: bool,
     pub orchestrator_port: u16,
     pub chunk_max_chars: usize,
     pub retrieval_top_k_candidates: usize,
@@ -117,6 +118,15 @@ impl AppConfig {
             enable_graph_extraction: env::var("ENABLE_GRAPH_EXTRACTION")
                 .map(|v| v.eq_ignore_ascii_case("true") || v == "1")
                 .unwrap_or(false),
+            rrag_ui_enabled: env::var("RRAG_UI_ENABLED")
+                .ok()
+                .map(|v| {
+                    !matches!(
+                        v.trim().to_ascii_lowercase().as_str(),
+                        "false" | "0" | "no" | "off" | "disabled"
+                    )
+                })
+                .unwrap_or(true),
             orchestrator_port: env::var("ORCHESTRATOR_PORT")
                 .ok()
                 .and_then(|p| p.parse().ok())

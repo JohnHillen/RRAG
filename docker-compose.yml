@@ -225,6 +225,7 @@ services:
       - .env
     environment:
       - SURREAL_URL=${SURREAL_URL:-http://surrealdb:8000}
+      - RRAG_UI_ENABLED=${RRAG_UI_ENABLED:-true}
       - TEI_EMBED_URL=${TEI_EMBED_URL:-http://tei-embed:80}
       - TEI_RERANK_URL=${TEI_RERANK_URL:-http://tei-rerank:80}
       - TEI_RERANK_FAST_URL=${TEI_RERANK_FAST_URL:-http://tei-rerank-fast:80}

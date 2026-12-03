@@ -24,6 +24,7 @@ LLM_MODEL_ARG=""
 LLM_PROVIDER_ARG=""
 LLM_URL_ARG=""
 ORCHESTRATOR_PORT_ARG=""
+UI_ENABLED_ARG=""
 SURREAL_PORT_ARG=""
 EMBED_PORT_ARG=""
 RERANK_PORT_ARG=""
@@ -76,6 +77,8 @@ LLM CONFIGURATION:
 
 PORT CONFIGURATION (Auto-fallback to next free port if occupied):
   --port <num>           Sets main port for Chat UI, REST API & MCP (Default: 8080).
+  --ui <true|false>      Enables or disables the built-in Chat UI (RRAG_UI_ENABLED).
+  --no-ui                Shorthand for --ui false (headless REST/MCP API mode).
   --surreal-port <num>   Sets host port for SurrealDB (Default: 8000).
   --embed-port <num>     Sets port for TEI Embedding server (Default: 8081).
   --rerank-port <num>    Sets port for TEI Reranker High (Default: 8082).
@@ -139,6 +142,14 @@ while [[ $# -gt 0 ]]; do
         --port)
             ORCHESTRATOR_PORT_ARG="$2"
             shift 2
+            ;;
+        --ui)
+            UI_ENABLED_ARG=$(echo "$2" | tr '[:upper:]' '[:lower:]')
+            shift 2
+            ;;
+        --no-ui)
+            UI_ENABLED_ARG="false"
+            shift
             ;;
         --surreal-port)
             SURREAL_PORT_ARG="$2"
@@ -647,6 +658,9 @@ update_env_var "CHUNK_MAX_CHARS" "1000"
 if [[ -n "$ORCHESTRATOR_PORT_ARG" ]]; then
     update_env_var "ORCHESTRATOR_PORT" "$ORCHESTRATOR_PORT_ARG"
 fi
+if [[ -n "$UI_ENABLED_ARG" ]]; then
+    update_env_var "RRAG_UI_ENABLED" "$UI_ENABLED_ARG"
+fi
 if [[ -n "$SURREAL_PORT_ARG" ]]; then
     update_env_var "SURREAL_PORT" "$SURREAL_PORT_ARG"
 fi
@@ -761,6 +775,7 @@ echo -e "  • TEI Endpoints   : Embed=${TEI_EMBED_URL} | Rerank=${TEI_RERANK_UR
 echo -e "  • LLM Provider    : ${LLM_PROVIDER} (${LLM_MODEL} @ ${LLM_BASE_URL})"
 echo -e "  • SurrealDB Port  : ${SURREAL_PORT}"
 echo -e "  • RAG API Port    : ${ORCHESTRATOR_PORT}"
+echo -e "  • Built-in Chat UI: ${RRAG_UI_ENABLED:-true}"
 
 # 4A. If --mode metal (Apple Silicon M1–M6): Launch native Metal TEI processes
 if [[ "$MODE" == "metal" ]]; then
@@ -921,7 +936,11 @@ if [[ "$MODE" == "metal" ]]; then
     echo -e "  • Clean shutdown       : ./setup.sh --stop"
 fi
 echo -e "\nAvailable endpoints of the Rust RAG Orchestrator:"
-echo -e "  • 🦀 Leptos WASM Chat UI   : http://localhost:${ORCHESTRATOR_PORT}/"
+if [[ "${RRAG_UI_ENABLED:-true}" == "false" || "${RRAG_UI_ENABLED:-true}" == "0" || "${RRAG_UI_ENABLED:-true}" == "no" || "${RRAG_UI_ENABLED:-true}" == "off" ]]; then
+    echo -e "  • 🦀 Built-in Chat UI      : DISABLED (RRAG_UI_ENABLED=${RRAG_UI_ENABLED})"
+else
+    echo -e "  • 🦀 Leptos WASM Chat UI   : http://localhost:${ORCHESTRATOR_PORT}/"
+fi
 echo -e "  • Health Check             : http://localhost:${ORCHESTRATOR_PORT}/health"
 echo -e "  • Document Ingestion (JSON): POST http://localhost:${ORCHESTRATOR_PORT}/v1/ingest"
 echo -e "  • File Upload (PDF/MD/TXT) : POST http://localhost:${ORCHESTRATOR_PORT}/v1/ingest/file"
